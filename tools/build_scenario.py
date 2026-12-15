@@ -762,10 +762,12 @@ def second_ending_setup(layer, nodes, lm, fate_badge=(), answer=None, node_xy=No
     elif len(cand) == 1:
         out["badged"] = cand[0]
     elif len(cand) > 1:
-        out["badged"] = cand[0]
-        out["notes"].append("⚠️ 左区有 %d 个命运所指带徽章 %s → 先按第一个算；"
-                            "请用 --second-ending-node 手报真正的二结局入口"
-                            % (len(cand), "、".join(f"({q[0]},{q[1]})" for q in cand)))
+        # 多个带徽章入口时不能猜「取第一个」：选错终点/入口会直接走错关卡，
+        # 且另一个带徽章命运所指还会按普通 7 分可进。必须让玩家手报。
+        out["error"] = ("左区有 %d 个命运所指带徽章 %s ——无法确定哪一个是二结局入口；"
+                        "请用 --second-ending-node c,r 手报真正的入口"
+                        % (len(cand), "、".join(f"({q[0]},{q[1]})" for q in cand)))
+        return out
 
     b = out["badged"]
     out["plain"] = [q for q in left if q != b]
@@ -1031,8 +1033,8 @@ def resolve_right_dots(image_or_im, grid, gx, gy, lm, manual="", auto=False):
     报出空地坐标后形状唯一锁定，边表才算「已核验」。
 
     `manual` = `--right-dots "c,r;c,r"`（玩家口报，**最可靠**）；
-    `auto`   = `--auto-dots`（像素检测，**实验性**：目前的判据只能挑出「格心有一团
-               灰白、整块不够亮」的格子，实拍标定还差一个样本，见 label_ocr.DOT_*）。
+    `auto`   = `--auto-dots`（像素检测，2026-11-02 已在实拍上标定：亮环 + 暗心 + 不够亮，
+                阈值见 label_ocr.DOT_*；检不到就退回多解 ⚠️）。
     手报格式错 → 抛 ValueError（调用方按「参数错」判 ❌）。
     """
     dots = []
@@ -1051,7 +1053,7 @@ def resolve_right_dots(image_or_im, grid, gx, gy, lm, manual="", auto=False):
             dots, dn = LO.detect_empty_dots(image_or_im, gx, gy, grid, lm)
             notes += dn
             if not dots:
-                notes.append("右区空地圆点：自动检测没找到（阈值保守、且未按实拍标定）"
+                notes.append("右区空地圆点：自动检测没找到（阈值保守）"
                              "——需要就手报 --right-dots c,r;c,r")
         except Exception as exc:                       # noqa: BLE001  像素检测整体失败
             notes.append(f"右区空地圆点自动检测失败：{exc}（可手报 --right-dots）")
@@ -1383,6 +1385,10 @@ def read_grid(path, layer, cfg, rows):
     不再无条件按 11/12/14 列硬套（左区居中时会把格点顶出地图区）。
     """
     labels = LO.read_image(path)
+    if len(labels) < 4:
+        raise SystemExit(
+            f"❌ 这张图上只认出 {len(labels)} 个节点标签——不是可规划的树海地图"
+            "（Loading/战斗/遮挡？）。回去重截，不要硬套 --layer 生成空场景。")
     # center：屏幕中心（噪声级平局判决，防「最左列无标签 → 整图偏一列」，2026-10-29b）
     _W, _H = Image.open(path).size
     if int(layer) == 6 and "源流" in str(cfg or ""):
@@ -1405,6 +1411,8 @@ def read_grid(path, layer, cfg, rows):
     # 橡果=迷藏（记坐标，稍后把 +12 并入所在节点）。必须在建 nodes 之前改写 grid。
     try:
         _bd = LO.apply_badges(im, grid, gx, gy, cols, rows, layer=layer)
+        if _bd.get("ok", True) is False:
+            raise RuntimeError(_bd.get("error") or "徽章检测失败")
         ginfo["badge_ok"] = True
         for _bn in _bd["notes"]:
             print("  徽章：" + _bn)
@@ -1477,7 +1485,7 @@ def main():
                          "没有空地位置永远多解 → 只能 ⚠️）；空地是 **0 分中继（可穿过）**，"
                          "报出来才能把穿过它的形状表边接进图里（不报就只能丢边、结论偏保守）")
     ap.add_argument("--auto-dots", dest="auto_dots", action="store_true",
-                    help="自动检测右区空地圆点（**实验性**，实拍标定还差一个样本；"
+                    help="自动检测右区空地圆点（实拍标定；"
                          "检测不到不报错，只是退化回「多解 → ⚠️」）")
     ap.add_argument("--four-ending", dest="four_ending", default=None,
                     metavar="要|不要",
@@ -1648,6 +1656,10 @@ def main():
             extra_cells, rz_notes = right_zone(a.layer, grid, cells, edges, lm,
                                                meta=_rz_meta, dots=_right_dots,
                                                probe=_probe)
+            # 只保留真正有效的右区空地圆点（左区/已有标签格被 right_zone 剔除）。
+            # 旧代码继续用原始 _right_dots 写 block_except/cell_values，可能把左区硬墙
+            # 或带标签节点当 0 分中继放行/改价。
+            _right_dots = list(_rz_meta.get("dots") or [])
             if not extra_cells:
                 raise SystemExit("❌ 截图是完整宽度、本层应有右区，但右区一格都没读到——"
                                  "可能切边/OCR 漏检；先重截或核对，别生成缺右区的 scenario")

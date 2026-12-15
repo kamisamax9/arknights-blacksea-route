@@ -681,7 +681,7 @@ def verdict(problems, unknown, warnings, pending=(), backs=()):
     return "✅ 可用" + _qual + ("（回头步均为必经）" if backs else ""), 0
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("image")
     ap.add_argument("--layer", type=int, required=True, choices=[1, 2, 3, 4, 5, 6])
@@ -693,6 +693,9 @@ def main():
                     help="--start 的来源：player=玩家口报（事实）；detected=**observe.py 的"
                          "小人检测**（待确认）。observe 透传时必须写 detected，否则判词会把"
                          "一个从图上猜出来的坐标算成「玩家口报的事实」")
+    ap.add_argument("--start-warned", dest="start_warned", action="store_true",
+                    help="observe.py 透传：起点候选不唯一/只能是猜的——判词按「待确认」计，"
+                         "不当作构型表已背书的起点")
     ap.add_argument("--mode", default=None, choices=R.mode_choices(),
                     help="分队模式（SKILL.md 〇·〇）：N16文明开化（内部名「文明开化」）=旧默认"
                          "（通过追猎进入二~六层时大概率出现理想源、+2AP+4藏品，--root 必传；"
@@ -718,7 +721,7 @@ def main():
                          "空地是 **0 分中继（可穿过）**：报出来才能把穿过它的形状表边接进图，"
                          "不报就只能丢边、结论偏保守")
     ap.add_argument("--auto-dots", dest="auto_dots", action="store_true",
-                    help="自动检测右区空地圆点（**实验性**，未按实拍标定；检不到就退回多解 ⚠️）")
+                    help="自动检测右区空地圆点（按实拍标定；检不到就退回多解 ⚠️）")
     ap.add_argument("--four-ending", dest="four_ending", default=None,
                     metavar="要|不要",
                     help="**二层必答**（玩家手报/截图识别到二层都要先问）：本局是否要打四结局？"
@@ -781,7 +784,7 @@ def main():
                     help="判词前附一段「转述文案」（【结论】【下一步】【备选】【再看】【风险】），"
                          "给小模型/流水线**逐字转达**用；会顺带收集 slack=3 内的备选解"
                          "（仅整体求解分支收集；分阶段/二层多候选不产出备选并如实说明）")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
 
     # 两个模式开关都必须在任何建场景/求解之前定下（grants、定价、block、终点约束都按它们算）
     R.set_mode(a.mode)
@@ -873,6 +876,16 @@ def main():
             print("❌ 不可用：")
             print(f"   - {_flag} 坐标格式错误：{exc}（正确写法如 3,0）")
             return 3
+    # --visited 写坏不能只记备注：那会让滚动模式拿空 visited 继续算，
+    # 已打过的树根/行商重新计分、grants 重新发放，预算虚高（与 build_scenario 硬失败不一致）。
+    if a.visited:
+        for _part in filter(None, a.visited.split(";")):
+            try:
+                RS.xy(_part)
+            except ValueError as exc:
+                print("❌ 不可用：")
+                print(f"   - --visited 坐标格式错误：{_part!r}（{exc}；正确写法 \"c,r\"，多段用分号）")
+                return 3
 
     problems = []          # 任何一条都会让整体判 ❌
     warnings = []          # 不致命、但会改变可信度：最终判「⚠️ 有条件可用」并在判词里列全
@@ -882,7 +895,18 @@ def main():
     # ── 1. 读图 ────────────────────────────────────────────────
     rows = LO.layer_dims(a.layer, a.config)[1]
     labels = LO.read_image(a.image)
-    _W, _H = Image.open(a.image).size
+    if len(labels) < 4:
+        print("❌ 不可用：")
+        print(f"   - 这张图上只认出 {len(labels)} 个节点标签——不是可规划的树海地图，"
+              "或画面被 Loading/战斗/遮挡截断。")
+        print("   · 回到地图那一屏重截（或让玩家现场截图再传 --image）；"
+              "别手传 --layer 硬套一张非地图截图。")
+        return 3
+    # 同一张图只解码/转 RGB 一次：后面 align_lattice / 徽章 / 探针/ 起点检测都复用它，
+    # 旧代码在本步、align_lattice 内部、徽章/起点前各打开一次（三次 Image.open + convert）。
+    with Image.open(a.image) as _src:
+        im = _src.convert("RGB")
+        _W, _H = im.size
     # 三/四/五层可能**没有右区**（未获取四结局前置藏品，左区居中）。
     # 按「完整宽度 vs 左区宽度」A/B 选列；没有右区时不再按 11/12/14 列硬套。
     # 六层有两个完全不同的图（2026-10-30）：盲目者所见 5×4 / 源流交汇处 6×5。
@@ -928,13 +952,12 @@ def main():
                         "或核对 --layer/--config 是否选错")
     gy = sorted(LO.choose_lattice([l[1] for l in labels], rows, center=0.49 * _H), reverse=True)
     # 小人锚点自证：最左列只有起点（无标签）时整体会右移一列（2026-10-29 一层）。
-    gx, gy, _align_note = LO.align_lattice(a.image, labels, gx, gy, cols, rows)
+    gx, gy, _align_note = LO.align_lattice(im, labels, gx, gy, cols, rows)
     if _align_note:
         notes.append(_align_note)
     # 先把「格 → 标签」铺好：起点判据（无标签格）和地标判据（险路恶敌/尽头）都要用它，
     # 2026-10-28 曾把它放在这些判据之后 → UnboundLocalError。
     grid = LO.assign(labels, gx, gy, cols, rows)
-    im = Image.open(a.image).convert("RGB")
     # 白圈徽章（2026-10-30）：压在「不期而遇」上要分两种——
     # 骷髅面罩=泪之聚落（0 分、默认不进，可 0 分过路）、蜘蛛=线人（正常分）；
     # 失与得/作战只提示、不改价；**橡果=迷藏**（记坐标，收益 +12 并入所在节点，
@@ -944,6 +967,10 @@ def main():
     fate_badge = []
     try:
         _bd = LO.apply_badges(im, grid, gx, gy, cols, rows, layer=a.layer)
+        if _bd.get("ok", True) is False:
+            # apply_badges 为了旧调用方把异常包成 notes 返回；这里必须重新当成失败，
+            # 否则「徽章读崩 → ❌」闸门形同虚设（模板缺失/导入失败都被静默吞掉）。
+            raise RuntimeError(_bd.get("error") or "徽章检测失败")
         for _bn in _bd["notes"]:
             print("  徽章：" + _bn)
         acorn_cells = _bd["acorn"]
@@ -987,8 +1014,14 @@ def main():
     # （前者校正起点，后者换构型——见 resolve_start）。
     outside_probe = [q for q in grid
                      if q[0] <= BS.left_max(a.layer, cols, a.config) and q not in cells]
+    # 滚动重算时玩家可能已经走进右区：extras 还没拼进来，先用「左区构型 + 图上右区格」
+    # 做当前格存在性检查，否则右区 (x>lm) 的合法当前格会被判「不在构型里」。
+    _start_cells = cells
+    if a.visited:
+        _lm_pre = BS.left_max(a.layer, cols, a.config)
+        _start_cells = set(cells) | {q for q in grid if q[0] > _lm_pre}
     start, start_warned = resolve_start(start, cfg_start, explicit_start, cand_cells,
-                                        grid, cells, outside_probe, edges,
+                                        grid, _start_cells, outside_probe, edges,
                                         a.layer, a.config, problems, notes,
                                         rolling=bool(a.visited))
     if start is None:
@@ -1062,6 +1095,18 @@ def main():
             extra_cells, rz_notes = BS.right_zone(a.layer, grid, cells, edges, lm,
                                                   meta=_rz_meta, dots=_right_dots,
                                                   probe=_probe)
+            # right_zone 只把合法圆点写回 meta["dots"]（左区/有标签格会被剔除）。
+            # 后续 block_except/cell_values 必须用过滤后的清单：旧代码继续用原始
+            # _right_dots，会把右区有标签格改成 0 分、甚至把左区硬墙从 block 里放出来。
+            _eff_dots = list(_rz_meta.get("dots") or [])
+            _bad_labeled_dots = [q for q in _right_dots
+                                 if q[0] > lm and q not in _eff_dots]
+            if _bad_labeled_dots:
+                problems.append(
+                    "报来的空地圆点落在**已有标签的右区格**："
+                    + "、".join(f"({q[0]},{q[1]})" for q in _bad_labeled_dots)
+                    + "——那不是空地，不能当 0 分中继/开墙或改价。核对 --right-dots 后重跑")
+            _right_dots = _eff_dots
             for n in rz_notes:
                 print("  " + n)
             # 右区格数对不上固定构成（三层 6 / 四层 7 / 五层 9）→ 数据本身不可信。
@@ -1184,11 +1229,20 @@ def main():
             print(f"    ({k})  地图「{shown}」 → {t}" + (f"（{'、'.join(why)}）" if why else ""))
 
     if forced:
-        bad = [(k, t, nodes.get(k)) for k, t in forced.items() if nodes.get(k) != t]
+        _root_key = RS.key_xy(rq) if a.root else None
+        # 六层定点里的 (0,2)/(4,3) 是「紧急作战」，但玩家报的树根就长在其中一格上
+        # （六层固定解本来就要求报树根）。树根是玩家口报事实，优先于伪装成紧急作战的定点；
+        # 旧代码把它判成「定点覆盖失败」→ 六层标准输入必然 ❌。
+        bad = [(k, t, nodes.get(k)) for k, t in forced.items()
+               if nodes.get(k) != t
+               and not (k == _root_key and nodes.get(k) == "树根")]
         if bad:
             problems.append("定点覆盖失败：" + "、".join(
                 f"({k}) 应为{t} 实际{v}" for k, t, v in bad))
-        print("  定点覆盖：" + "、".join(f"{k}={t}" for k, t in sorted(forced.items())))
+        _forced_show = dict(forced)
+        if _root_key and _root_key in _forced_show and nodes.get(_root_key) == "树根":
+            _forced_show[_root_key] = "树根（玩家口报，覆盖定点紧急作战）"
+        print("  定点覆盖：" + "、".join(f"{k}={t}" for k, t in sorted(_forced_show.items())))
 
     grants = {}
     # 树根（理想源）的 +2 AP **按模式**：文明开化 +2；普通分队 0（不再回复）。
@@ -1344,6 +1398,9 @@ def main():
         # 终点已经交给 se["final"]（左区带徽章命运所指）：别让后续判词/--explain 的
         # 风险段再要求「最后一步 = 险路恶敌」——那会把正确解报成违规。
         end_type, end_txt = None, ""
+    if _se_override and a.final:
+        notes.append("--final 已被五层二结局终点接管（终点由二结局答案决定），"
+                     "本次不按 --final 手报坐标求解")
     _se_force_joint = bool(_se_override and se["final"][0] <= lm)
     if end_types:
         sc["final_type"] = list(end_types)
@@ -1381,7 +1438,7 @@ def main():
                                           if t not in _soft_end]
             print("  迷藏（橡果）：带橡果的「" + "/".join(_soft_end) +
                   "」按**软终点**处理（可当中继，12 分）——建议留给最后一步")
-    elif a.final:
+    elif a.final and not _se_override:
         problems.append("--final 只在「险路尽头」终点模式下有意义（本次是全程追猎，已忽略）")
     elif a.layer == 5 and se.get("final") is not None:
         # 五层终点永远是「命运所指」：
@@ -1522,10 +1579,10 @@ def main():
               + "、".join(f"({q[0]},{q[1]})" for q in _acorn_except))
     _acorn_waste = BS.acorn_wasted_cells(nodes, sc["block"], acorn_cells, _acorn_pairs)
     if _acorn_waste:
-        notes.append("橡果落在禁踩格 " +
-                     "、".join(f"({q[0]},{q[1]})={t}" for q, t in _acorn_waste) +
-                     f"：这两类不放行（玩家口径），+{R.acorn_value():g} 分也不改变"
-                     " → 这一层迷藏吃不到（要拿就得先确认能不能破例）")
+        warnings.append("橡果落在禁踩格 " +
+                        "、".join(f"({q[0]},{q[1]})={t}" for q, t in _acorn_waste) +
+                        f"：这两类不放行（玩家口径），+{R.acorn_value():g} 分也不改变"
+                        " → 这一层迷藏吃不到（要拿就得先确认能不能破例）")
     if must:
         print("  必走节点：" + "，".join(
             f"({x},{y})={nodes.get(RS.key_xy((x, y)), '?')}" for x, y in must))
@@ -1685,8 +1742,8 @@ def main():
     if xianxing_cands and not no_solution:
         _cand_qs = {q for q, _d in xianxing_cands}
         if not any(q in _cand_qs for q, _it, _cv in path):
-            notes.append("这条路线一格「先行一步」候选都没经过 → 拿不到三结局前置收藏品"
-                         "（换路线/补跳跃件，或先在这些候选格里探明）")
+            warnings.append("这条路线一格「先行一步」候选都没经过 → 拿不到三结局前置收藏品"
+                            "（换路线/补跳跃件，或先在这些候选格里探明）")
     # 2026-10-29 修复：整体求解（--joint / 终点模式）也要检查「右区必进」——
     # 旧代码只在分阶段分支里查 right_entered，--joint --no-must 时一步不进右区照样 ✅
     # （三层实景实测：分阶段 ❌ 19.8 vs --joint ✅ 35.0）。
@@ -1699,6 +1756,18 @@ def main():
     # 同分比价的状态（求解器两阶段：先定最大毛分，再在追平前提下压道具价）
     if segments is None:
         cost_info = getattr(solver, "last_cost", None) or {}
+    # 两段目标里「分数已证最优」不等于「道具价也最省」：阶段 B 被截断时，
+    # ✅ 的判词仍说「已证最优」会掩盖「还有更省同分解」。这里显式降级为风险。
+    _ci_cost = (cost_info or {}).get("cost", 0)
+    if 0 < _ci_cost < (1 << 29) and not cost_info.get("cost_proven"):
+        if cost_info.get("tie_phase"):
+            warnings.append(
+                "同分更省道具的搜索被预算截断（当前分数已证最优，但道具价可能不是最省）"
+                "；要完整证明请加大 --max-time 重跑")
+        else:
+            warnings.append(
+                "没有完成同分比价（第一阶段已用尽预算），当前道具价不一定最省；"
+                "要完整证明请加大 --max-time 重跑")
     # 2026-11-02 判词语义改造（玩家审阅第 1 条）：
     # **「预算内没找到解」≠「无解」，也 ≠「不可用」**。旧写法把「撞上限」和「无可行解」
     # 一起塞进 problems → 一律 `❌ 不可用`（exit 3）；于是一次 --max-time 给少了，
@@ -1832,8 +1901,9 @@ def main():
     _start_player = bool(explicit_start) and getattr(a, "start_origin", "player") == "player"
     # 滚动重算时起点=玩家当前所在格，与构型表的进层起点本来就不同，不能算「未背书」
     _start_weak = (not _start_player) and (not a.visited) and (
-        start_warned or (start is not None and cfg_start is not None
-                         and tuple(start) != tuple(cfg_start)))
+        start_warned or getattr(a, "start_warned", False)
+        or (start is not None and cfg_start is not None
+            and tuple(start) != tuple(cfg_start)))
     if _start_player:
         inputs.append(("起点", "事实", "玩家口报"))
     elif _start_weak:
@@ -2028,10 +2098,15 @@ def main():
     elif start and edges and BS.config_start(a.layer, a.config) is None:
         cells_all = {p for e in edges for p in e}
         if tuple(start) in cells_all and tuple(start) not in grid:
-            if _should_learn_start(problems, n_pre_solve, explicit_start, start_warned):
-                BS.learn_start(a.layer, a.config, start)
+            _sw = bool(start_warned or getattr(a, "start_warned", False))
+            if _should_learn_start(problems, n_pre_solve, explicit_start, _sw):
+                try:
+                    BS.learn_start(a.layer, a.config, start)
+                except OSError as exc:
+                    # 起点表只是下次识别的缓存；写盘失败不影响本局判词/路线。
+                    print(f"  （起点表写入失败：{exc}；本次判词不受影响）")
             else:
-                why = ("起点是猜的（判据打了 ⚠️）" if start_warned
+                why = ("起点是猜的（判据打了 ⚠️）" if _sw
                        else "本次校验未全过")
                 print(f"  （起点满足「格内+无标签」，但{why} → 不写入起点表，"
                       "下次通过后再记）")

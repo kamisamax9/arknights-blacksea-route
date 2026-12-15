@@ -88,10 +88,16 @@ def _white_components(m):
         from scipy import ndimage
         lab, n = ndimage.label(m)
         out = []
-        for i in range(1, n + 1):
-            yy, xx = np.nonzero(lab == i)
+        # 2026-12-16 性能：旧实现对每个连通域都执行一次 `lab == i`（全图比较）。
+        # 徽章图常见上百个白块 → 上百次全图扫描（实测 0.49s）。`find_objects` 直接给出
+        # 每个标号的包围盒，只在局部小窗里取坐标；结果与旧实现逐元素一致。
+        for i, sl in enumerate(ndimage.find_objects(lab), start=1):
+            if sl is None:
+                continue
+            sub = lab[sl]
+            yy, xx = np.nonzero(sub == i)
             if len(xx):
-                out.append((xx, yy))
+                out.append((xx + sl[1].start, yy + sl[0].start))
         return out
     except Exception:
         cell = 20
@@ -237,13 +243,20 @@ def _templates():
     if _TEMPLATES is None:
         _TEMPLATES = {}
         base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "examples")
+        missing = []
         for name in GLYPH_NAMES:
             p = os.path.join(base, "glyph-%s.png" % name)
             if not os.path.isfile(p):
+                missing.append(name)
                 continue
             im = Image.open(p).convert("RGB")
             _TEMPLATES[name] = _glyph_vec(im, im.width / 2.0, im.height / 2.0,
                                           im.width / 2.0)
+        # 少一个模板就会把对应字形静默判成 unknown（橡果/泪之聚落/二结局入口整类丢失）。
+        # 视作检测失败抛给 apply_badges → route/build 走「徽章读失败」闸门。
+        if missing:
+            _TEMPLATES = None
+            raise RuntimeError("字形模板缺失：%s（应在 tools/examples/ 下）" % "、".join(missing))
     return _TEMPLATES
 
 

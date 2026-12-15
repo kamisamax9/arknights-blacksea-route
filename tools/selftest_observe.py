@@ -239,6 +239,30 @@ def main():
         check("Loading 黑屏 → 不是地图", t_map_loading_black)
         check("正常地图灰阶 → 是地图", t_map_normal)
         check("亮色主界面 → 不是地图", t_map_bright_ui)
+
+        print("── grab / 输入错误出口 ──")
+
+        def t_grab_runs_path_matches_observe():
+            import grab as GR
+            assert GR.RUNS == old_runs, f"grab.RUNS={GR.RUNS} != observe.RUNS={old_runs}"
+
+        def t_crop_title_non_png_no_overwrite():
+            import grab as GR
+            from PIL import Image
+            p = os.path.join(tmp, "shot.jpg")
+            Image.new("RGB", (400, 200), (10, 20, 30)).save(p)
+            tpath = GR.crop_title(p)
+            assert tpath != p, "crop_title 把输出写回了原截图路径"
+            assert tpath.endswith("_title.png"), f"标题图路径异常：{tpath}"
+            assert Image.open(p).size == (400, 200), "原截图被标题裁剪图覆盖"
+
+        def t_input_error_code_is_3():
+            e = O.InputError("❌ 测试错误")
+            assert e.exit_code == 3 and str(e) == "❌ 测试错误"
+
+        check("grab 默认截图目录 = observe 的旧图闸目录", t_grab_runs_path_matches_observe)
+        check("非 .png 截图裁标题不覆盖原图", t_crop_title_non_png_no_overwrite)
+        check("输入错误带 exit 3 且保留消息文本", t_input_error_code_is_3)
     finally:
         O.RUNS = old_runs
         AF.CACHE = old_cache

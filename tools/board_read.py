@@ -52,13 +52,8 @@ WEAK_LAYERS = (1, 2)
 
 
 def _raw_ocr(path):
-    res, _ = LO.engine()(path)
-    out = []
-    for item in (res or []):
-        txt = item[1] if len(item) > 1 else ""
-        if txt:
-            out.append(str(txt).strip())
-    return out
+    # 与 read_image/observe 共用同一遍整图 OCR（带 mtime+size 缓存）。
+    return LO.raw_ocr_texts(path)
 
 
 def _match_layer(text):
@@ -84,6 +79,11 @@ def _match_layer(text):
                 if r > score:
                     best, score = val, r
     return (best if score >= 0.66 else None), score
+
+
+def match_layer(text):
+    """公开给 observe.py 的标题模糊匹配（与 board_read 同一把尺子）。"""
+    return _match_layer(text)
 
 
 def _clusters(vals, tol=40.0):
@@ -128,7 +128,17 @@ def read_board(path, layer=None):
     score = 1.0
     note = ""
     if layer is None:
-        layer, title, score = read_layer(im)
+        # 先复用整图 OCR 的顶部文字（标题本就在整图里）；认不出再裁标题区单独 OCR。
+        # 这样 read_board 的标题 + 节点标签共用一遍整图 OCR，省一次 2~4s 调用。
+        _H = im.size[1]
+        _top = [t for _cx, cy, t, _c in LO.raw_ocr_items(path)
+                if cy <= 0.12 * _H]
+        _txt = "".join(_top)
+        _l, _s = _match_layer(_txt)
+        if _l is not None:
+            layer, title, score = _l, _txt, _s
+        else:
+            layer, title, score = read_layer(im)
         if layer is None:
             return {"ok": False, "layer": None, "title": title,
                     "error": f"认不出层（标题 OCR 读到「{title or '空'}」）"}
@@ -249,10 +259,6 @@ def read_board(path, layer=None):
             if cell not in grid:
                 start = cell
                 break
-    if start is None and cands:
-        c, r = cands[0]
-        start = (c, rows - 1 - r)
-
     cells = dict(grid)
     if start is not None:
         cells.setdefault(start, ("起点", 1.0, ""))

@@ -58,6 +58,8 @@ def layer_dims(layer, cfg=None):
     """
     if int(layer) == 6 and cfg is not None and "源流" in str(cfg):
         return SIX_VARIANT_DIMS["源流"]
+    if int(layer) == 5 and cfg is not None and str(cfg).strip().upper() == "L8":
+        return LAYER_VARIANT[(5, 13)]
     return LAYER_DIMS[int(layer)]
 # 左区最右列（右区不属于构型表，自检时必须排除，否则会误报「越界」）
 LEFT_MAX = {1: 4, 2: 4, 3: 6, 4: 7, 5: 9, 6: 5}
@@ -73,6 +75,7 @@ CANDIDATES = [
 ]
 
 _ENGINE = None
+_RAW_OCR_CACHE = {}
 
 
 def engine():
@@ -101,6 +104,54 @@ def engine():
                 f"   原始错误：{exc}") from None
         _ENGINE = RapidOCR()
     return _ENGINE
+
+
+def _raw_ocr_result(path):
+    """整图 OCR 原始结果（**同一进程内缓存**）。
+
+    2026-12-16 性能：observe 先读标题/节点，再经 route.py 读同一张图时，原来会把
+    整图 OCR 跑两遍（单遍 3~4s）。缓存键带绝对路径 + size + mtime_ns：同一张图
+    重复调用直接复用；文件被覆盖（mtime/size 变化）自动失效，不会绕过旧图闸。
+    """
+    key = None
+    try:
+        st = os.stat(path)
+        key = (os.path.abspath(path), st.st_size, st.st_mtime_ns)
+    except (OSError, TypeError):
+        pass
+    if key is not None:
+        hit = _RAW_OCR_CACHE.get(key)
+        if hit is not None:
+            return hit
+    res, _ = engine()(path)
+    res = res or []
+    if key is not None:
+        if len(_RAW_OCR_CACHE) >= 8:      # 一轮只会用一两张图；防长进程攒内存
+            _RAW_OCR_CACHE.clear()
+        _RAW_OCR_CACHE[key] = res
+    return res
+
+
+def raw_ocr_items(path):
+    """整图 OCR 原始条目 → [(cx, cy, text, conf)]（不按词表/地图区域过滤）。"""
+    out = []
+    for item in _raw_ocr_result(path):
+        if isinstance(item, (list, tuple)) and len(item) > 1 and item[1]:
+            box = item[0]
+            try:
+                xs = [q[0] for q in box]
+                ys = [q[1] for q in box]
+                cx, cy = sum(xs) / 4.0, sum(ys) / 4.0
+            except (TypeError, IndexError):
+                cx = cy = 0.0
+            conf = item[2] if len(item) > 2 and item[2] is not None else 0.0
+            out.append((cx, cy, str(item[1]).strip(), float(conf)))
+    return out
+
+
+def raw_ocr_texts(path):
+    """整图 OCR 的全部文本（按出现顺序），给标题/层号等用途复用同一遍 OCR。"""
+    return [t for _cx, _cy, t, _c in raw_ocr_items(path)]
 
 
 def _dist(a, b):
@@ -132,15 +183,16 @@ def snap(text, cands=CANDIDATES, maxd=1):
 
 def read_image(path, min_conf=0.6):
     """整图 OCR → [(cx, cy, text, conf)]（已校正词表）。"""
-    res, _ = engine()(path)
-    out = []
+    res = _raw_ocr_result(path)
+    raw_items = []
     for item in (res or []):
         box, txt, conf = item
         if conf is None or conf < min_conf:
             continue
         raw = txt.strip()
-        # 行动力徽章上的数字会被当成文字读出来（如「7」），必须丢掉
-        if len(raw) < 2 or raw.isdigit():
+        # 行动力徽章上的数字会被当成文字读出来（如「7」），必须丢掉。
+        # 单字先保留：OCR 会把「未知的诡秘」拆成「未」「秘」两框（见下面的合并）。
+        if not raw or raw.isdigit():
             continue
         xs = [q[0] for q in box]
         ys = [q[1] for q in box]
@@ -150,38 +202,52 @@ def read_image(path, min_conf=0.6):
         norm = raw
         for ch in '「」“”"\'‘’ \u3000':
             norm = norm.replace(ch, "")
-        snapped, d = snap(norm if norm else raw)
-        # 词表之外的一律丢掉：YOU ARE HERE / [HUMAN] / 行动力 这些不是节点标签，
-        # 留着会把行聚类拉偏（一层的 YOU ARE HERE 曾把整行中心从 270 拖到 300）
-        if snapped not in CANDIDATES:
-            continue
-        out.append([cx, cy, snapped, float(conf), raw])
+        raw_items.append([cx, cy, norm or raw, float(conf), raw])
     # 只保留地图区域内的文字：顶部标题/等级栏、底部资源栏都会污染行聚类
-    if out:
+    if raw_items:
         from PIL import Image as _I
         W, H = _I.open(path).size
-        out = [t for t in out if 0.15 * H <= t[1] <= 0.88 * H and 0.05 * W <= t[0] <= 0.96 * W]
-    # 标签被别的图标挡住时会断成两截（如「未」+「秘」），拼接后再试一次
-    merged = []
-    used = [False] * len(out)
-    for i in range(len(out)):
-        if used[i]:
+        raw_items = [t for t in raw_items
+                     if 0.15 * H <= t[1] <= 0.88 * H and 0.05 * W <= t[0] <= 0.96 * W]
+    # 标签被别的图标挡住时会断成两截（如「未」+「秘」），拼接后再试一次。
+    # 2026-12-16 修复：旧代码先按 CANDIDATES 过滤、再做拼接——每一段都已经是一个完整
+    # 候选词，拼起来永远不可能是候选词，合并分支是死代码；单字碎片还先被 `len<2` 丢掉。
+    # 现在先按几何关系合并原始框，再 snap/过滤词表外文字。
+    n = len(raw_items)
+    merged_at = {}
+    used = set()
+    order = sorted(range(n), key=lambda i: (raw_items[i][1], raw_items[i][0]))
+    for i in order:
+        if i in used:
             continue
-        xi, yi, ti, ci, ri = out[i]
-        if len(ri) < 4:
-            for j in range(len(out)):
-                if j == i or used[j]:
-                    continue
-                xj, yj, tj, cj, rj = out[j]
-                if abs(yj - yi) < 18 and 0 < xj - xi < 95:
-                    cat = ri + rj if xi < xj else rj + ri
-                    s, d = snap(cat)
-                    if d == 0:
-                        merged.append([(xi + xj) / 2, (yi + yj) / 2, s, min(ci, cj), cat])
-                        used[i] = used[j] = True
-                        break
-        if not used[i]:
-            merged.append([xi, yi, ti, ci, ri])
+        xi, yi, ti, ci, _ri = raw_items[i]
+        for j in order:
+            if j == i or j in used or j in merged_at:
+                continue
+            xj, yj, tj, cj, _rj = raw_items[j]
+            if abs(yj - yi) < 18 and 0 < xj - xi < 95:
+                cat = ti + tj
+                s, d = snap(cat)
+                if d == 0:
+                    anchor = min(i, j)
+                    merged_at[anchor] = [(xi + xj) / 2, (yi + yj) / 2, s, min(ci, cj), cat]
+                    used.add(i)
+                    used.add(j)
+                    break
+    merged = []
+    for i, (xi, yi, ti, ci, ri) in enumerate(raw_items):
+        if i in merged_at:
+            merged.append(merged_at[i])
+        elif i in used:
+            continue
+        else:
+            # 词表之外的一律丢掉：YOU ARE HERE / [HUMAN] / 行动力 这些不是节点标签，
+            # 留着会把行聚类拉偏（一层的 YOU ARE HERE 曾把整行中心从 270 拖到 300）
+            if len(ti) < 2:
+                continue          # 单字只允许作为合并碎片，不能单独 snap 成「作战」这类词
+            snapped, _d = snap(ti)
+            if snapped in CANDIDATES:
+                merged.append([xi, yi, snapped, ci, ri])
     return merged
 
 
@@ -324,6 +390,7 @@ def lattice_residual(labels, resp, gx, gy):
     return rs
 
 _WARNED = set()
+_SPRITE_CACHE = None       # 单槽缓存：(im, gx, gy, labels_xy, result)
 
 
 def _warn_missing_scipy(exc):
@@ -365,6 +432,16 @@ def _sprite_evidence(im, gx, gy, labels=None):
     实测（5 张真截图）：只有站在带标签节点上的那张 keep=0，其余都留有干净小人块
     （keep = 26 / 38 / 48 / 103）。
     """
+    global _SPRITE_CACHE
+    # 同一张图、同一套格点/标签会被查询两次：align_lattice 一次、detect_start_candidates
+    # 一次。暖色掩码 + 连通域 + 每个图标块的剔除并不便宜（实测 2 次约 1s），结果可直接复用。
+    gx_key = tuple(float(v) for v in gx)
+    gy_key = tuple(float(v) for v in gy)
+    lab_key = tuple((float(lb[0]), float(lb[1])) for lb in labels) if labels else ()
+    hit = _SPRITE_CACHE
+    if (hit is not None and hit[0] is im and hit[1] == gx_key
+            and hit[2] == gy_key and hit[3] == lab_key):
+        return hit[4]
     a = np.asarray(im.convert("RGB"), dtype=np.int16)
     R, G, B = a[..., 0], a[..., 1], a[..., 2]
     H, W = R.shape
@@ -373,7 +450,10 @@ def _sprite_evidence(im, gx, gy, labels=None):
     m[int(0.90 * H):, :] = False
     m[:, : int(0.03 * W)] = False
     ys, xs = np.nonzero(m)
-    if len(xs) < 40:
+    # 2026-12-16 修：代码自述「四层实测小人仅约 34–36px」，总闸却还是 40。
+    # 整图暖色不足 40（只有小人/暗图）时会直接判「没小人」；总闸降到过滤后的同一门槛 12。
+    if len(xs) < 12:
+        _SPRITE_CACHE = (im, gx_key, gy_key, lab_key, None)
         return None
 
     on_labeled = False
@@ -390,16 +470,23 @@ def _sprite_evidence(im, gx, gy, labels=None):
             if n_blob:
                 keep = np.zeros_like(m)
                 tagged_n = 0
-                for i in range(1, n_blob + 1):
-                    bys, bxs = np.nonzero(lab_img == i)
-                    if len(bxs) < 8:
+                # 旧实现每个连通域做一次全图 `lab_img == i`；find_objects 只在包围盒内取点。
+                for i, sl in enumerate(ndimage.find_objects(lab_img), start=1):
+                    if sl is None:
+                        continue
+                    sub = lab_img[sl]
+                    bys_l, bxs_l = np.nonzero(sub == i)
+                    if len(bxs_l) < 8:
                         continue                    # 噪点小块
+                    bys = bys_l + sl[0].start
+                    bxs = bxs_l + sl[1].start
                     bx, by = float(bxs.mean()), float(bys.mean())
                     tagged = any(abs(lb[0] - bx) < 0.7 * cw0
                                  and 0.05 * ch0 < lb[1] - by < 0.95 * ch0
                                  for lb in labels)
                     if not tagged:
-                        keep[bys, bxs] = True       # 下方无文字 → 可能是小人
+                        region = keep[sl]
+                        region[bys_l, bxs_l] = True  # 下方无文字 → 可能是小人
                     else:
                         tagged_n += 1
                 if keep.sum() >= 12:
@@ -416,7 +503,9 @@ def _sprite_evidence(im, gx, gy, labels=None):
             _warn_missing_scipy(exc)
         except Exception:
             pass                                    # 其它异常 → 退回原行为
-    return xs, ys, on_labeled
+    res = (xs, ys, on_labeled)
+    _SPRITE_CACHE = (im, gx_key, gy_key, lab_key, res)
+    return res
 
 
 def _sprite_pixels(im, gx, gy, labels=None):
@@ -960,10 +1049,16 @@ def cell_dot_score(im, cx, cy, sp):
     """
     try:
         rad = max(8, int(round(DOT_RAD * float(sp))))
-        box = (int(cx - rad), int(cy - rad), int(cx + rad), int(cy + rad))
-        if box[0] < 0 or box[1] < 0 or box[2] > im.width or box[3] > im.height:
+        # 外圈 ring 在 r∈[1.5,2.6]×rad；旧裁片只给 ±rad，ring 永远为空、bg 恒 0，
+        # `bg > 45` 从不拒（亮背景/图标边缘也能被当成空地圆点）。裁片要覆盖到 2.6×rad。
+        pad = int(np.ceil(2.6 * rad))
+        x0 = max(0, int(round(cx)) - pad)
+        y0 = max(0, int(round(cy)) - pad)
+        x1 = min(im.width, int(round(cx)) + pad + 1)
+        y1 = min(im.height, int(round(cy)) + pad + 1)
+        if x1 - x0 < 8 or y1 - y0 < 8:
             return 0.0, 0.0, 0.0, 0.0
-        a = np.asarray(im.crop(box), dtype=np.float32)
+        a = np.asarray(im.crop((x0, y0, x1, y1)), dtype=np.float32)
     except Exception:
         return 0.0, 0.0, 0.0, 0.0
     if a.ndim < 3 or a.shape[0] < 8 or a.shape[1] < 8:
@@ -971,10 +1066,13 @@ def cell_dot_score(im, cx, cy, sp):
     g = a[..., :3].mean(axis=2)
     h, w = g.shape
     yy, xx = np.mgrid[0:h, 0:w]
-    cyy, cxx = (h - 1) / 2.0, (w - 1) / 2.0
+    cxx = float(np.clip(float(cx) - x0, 0.0, w - 1.0))
+    cyy = float(np.clip(float(cy) - y0, 0.0, h - 1.0))
     r = np.sqrt((xx - cxx) ** 2 + (yy - cyy) ** 2) / max(1.0, rad)   # 0–1（rad = 0.10 格距）
     disc = r <= 0.75
     ring = (r >= 1.5) & (r <= 2.6)      # 0.15–0.26 格距：外圈（背景）
+    if not disc.any():
+        return 0.0, 0.0, 0.0, 0.0
     maxv = float(g[disc].max())
     meanv = float(g[disc].mean())
     bg = float(np.median(g[ring])) if ring.any() else 0.0
@@ -1011,7 +1109,7 @@ def detect_empty_dots(img_or_im, gx, gy, cells, lm, rows=None, min_score=DOT_MIN
     返回 (dots, notes)：dots = [(x,y), …]（按分数降序）；notes = 证据/诊断行。
 
     只做**证据采集**，不判断这些格子能不能走——能不能走由建场景那边按
-    「空地=硬墙」处理（玩家 2026-11-02 裁决）。真正让它有用的是
+    「右区空地 = 0 分中继（可穿过）」处理（玩家 2026-11-02 裁决）。真正让它有用的是
     `build_scenario.match_right_shape()`：**只有能让形状唯一对上的圆点才会被采纳**，
     所以这里宁可放宽阈值，误检由形状表兜住。
     """
@@ -1075,16 +1173,18 @@ def apply_badges(im, grid, gx, gy, cols, rows, right_from=None, layer=None,
     try:
         import pixel_probe as PP
     except Exception as exc:                      # numpy 缺失等
-        return {"notes": [f"!! 徽章检测不可用：{exc}"], "acorn": [], "fate_badge": []}
+        return {"notes": [f"!! 徽章检测不可用：{exc}"], "acorn": [], "fate_badge": [],
+                "ok": False, "error": f"徽章检测不可用：{exc}"}
     sp = ((float(gx[-1]) - float(gx[0])) / max(1, len(gx) - 1)) if len(gx) > 1 else 124.0
     try:
         PP.set_scale(sp)
         items = PP.detect_badges(im, gx, gy, cols, rows, right_from=right_from)
     except Exception as exc:
         return {"notes": [f"!! 徽章检测失败：{exc}（不期而遇按普通值算）"], "acorn": [],
-                "fate_badge": []}
+                "fate_badge": [], "ok": False, "error": f"徽章检测失败：{exc}"}
     if not items:
-        return {"notes": ["未检测到白圈徽章"], "acorn": [], "fate_badge": []}
+        return {"notes": ["未检测到白圈徽章"], "acorn": [], "fate_badge": [],
+                "ok": True, "error": None}
     notes, acorn, fate_badge = [], [], []
     for it in items:
         q = it["cell"]
@@ -1149,14 +1249,17 @@ def apply_badges(im, grid, gx, gy, cols, rows, right_from=None, layer=None,
                 notes.append(f"⚠️ {tag} 空地 + 未收录字形「{gly}」（{score}）→ 请人工确认")
         else:
             notes.append(f"{tag} 「{node}」+ 字形「{gly}」（{score}，未收录组合）→ 请人工确认")
-    return {"notes": notes, "acorn": acorn, "fate_badge": fate_badge}
+    return {"notes": notes, "acorn": acorn, "fate_badge": fate_badge,
+            "ok": True, "error": None}
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("image")
-    ap.add_argument("--cols", type=int, required=True)
-    ap.add_argument("--rows", type=int, required=True)
+    ap.add_argument("--cols", type=int, default=None,
+                    help="列数；给了 --layer 可省略（按层表/构型定）")
+    ap.add_argument("--rows", type=int, default=None,
+                    help="行数；给了 --layer 可省略（按层表/构型定）")
     ap.add_argument("--x0", type=float)
     ap.add_argument("--y0", type=float, help="最下一行的 y")
     ap.add_argument("--dx", type=float)
@@ -1166,13 +1269,24 @@ def main():
     ap.add_argument("--config", help="构型名，例如 1/2/3 或 L6")
     ap.add_argument("--start", default=None, help="玩家口报的起点，如 0,0（优先于自动检测）")
     ap.add_argument("--badges", action="store_true",
-                    help="检测白圈徽章：把「不期而遇 + 线人」标成 不期而遇线人（价值 4）")
+                    help="检测白圈徽章：六种字形（泪之聚落/线人/失与得/无效验尸/迷藏橡果/流窜居民）"
+                         "与五层二结局入口；会按右区有无自动选列")
     a = ap.parse_args()
+    if a.cols is None or a.rows is None:
+        if a.layer in LAYER_DIMS:
+            _want = layer_dims(a.layer, a.config)
+            if a.cols is None:
+                a.cols = _want[0]
+            if a.rows is None:
+                a.rows = _want[1]
+        else:
+            ap.error("--cols/--rows 在未给 --layer 时必填")
 
     # **层数优先**：给了 --layer 就用层表里的固定维度，覆盖手动传的 --cols/--rows。
     # 层数是硬事实（一层 5x3、四层 12x5…），不允许被参数或自标定改写。
     # 例外：徽章模式（三/四/五层）要按「本层有没有右区」定列，见下面 choose_layer_cols。
-    if a.layer in LAYER_DIMS and not (a.badges and a.layer in (3, 4, 5)):
+    # 三/四/五层：不管开不开 --badges，都可按格点宽度判有无右区（无右区=7/8/10 列）。
+    if a.layer in LAYER_DIMS and a.layer not in (3, 4, 5):
         want = layer_dims(a.layer, a.config)
         if (a.cols, a.rows) != want:
             print(f"!! 层 {a.layer}（构型 {a.config or '默认'}）固定是 {want[0]}列×{want[1]}行，"
@@ -1180,6 +1294,10 @@ def main():
             a.cols, a.rows = want
 
     labels = read_image(a.image)
+    if not labels:
+        print("❌ 这张图上没读到任何节点标签——不是可规划的树海地图，或画面被 Loading/遮挡。")
+        print("   先回去重截；不要硬套 --layer 生成空格点。")
+        return 2
     # 版本戳：别的会话如果跑的是旧版，输出里没有这一行，一眼就能看出来
     print(f"label_ocr v{VERSION}")
     print(f"OCR 识别 {len(labels)} 条文字")
@@ -1187,17 +1305,17 @@ def main():
     # 徽章模式（三/四/五层）：先按格点宽度判本层有没有右区，再定列数。
     # 旧版直接按 11/12/14 列套——无右区局（左区居中 7/8/10 列）会整体错列，
     # 4 枚徽章全映射到错的格子（2026-10-30 实测）。
-    if a.badges and a.layer in (3, 4, 5) and a.x0 is None:
+    if a.layer in (3, 4, 5) and a.x0 is None:
         try:
             from PIL import Image as _Iw
             _W, _H = _Iw.open(a.image).size
             _cols, _gx, _info = choose_layer_cols([l[0] for l in labels], a.layer,
                                                   _W, cfg=a.config)
-            print(f"徽章模式：格点宽度判 {'有' if _info.get('has_right') else '无'}右区 → {_cols} 列")
+            print(f"格点宽度判 {'有' if _info.get('has_right') else '无'}右区 → {_cols} 列")
             a.cols = _cols
             a.rows = LAYER_DIMS[a.layer][1]
         except Exception as exc:
-            print(f"!! 徽章模式：列数判定失败（{exc}），按传入的 {a.cols} 列继续")
+            print(f"!! 列数判定失败（{exc}），按传入的 {a.cols} 列继续")
 
     if a.x0 is not None:
         gx = [a.x0 + a.dx * c for c in range(a.cols)]
@@ -1260,6 +1378,7 @@ def main():
     print(f"格点来源：{src_note}  x={[round(v) for v in gx]}")
     print(f"                 y={[round(v) for v in gy]}")
     # 格点校验：用图标位置验列距（列距估错会导致「整体错一列」，只看标签发现不了）
+    gate_failed = False
     try:
         from read_scene import response_map
         rs = lattice_residual(labels, response_map(a.image), gx, gy)
@@ -1277,6 +1396,7 @@ def main():
                   f"超差 {over}/{len(ar)}（阈值 中位≤{0.15*dx_now:.0f}px、超差≤20%）")
             if not ok:
                 print("   → 列距/原点被估偏，**这张读数的列号不可信**，请重截或手传 --x0/--dx")
+                gate_failed = True
     except Exception as exc:
         print(f"!! 格点校验跳过：{exc}")
 
@@ -1290,7 +1410,7 @@ def main():
     # 二层尽头、六层定点节点的命行路径不会覆盖，与 23-操作流程「--layer N --config X
     # 会自动覆盖」的承诺不一致。现在统一走 apply_config.config_fixed（与 route.py 同一份表），
     # 支持与 route.py 相同的 1/2/3/4/6 层。
-    if a.layer and a.config and a.layer in (1, 2, 3, 4, 6):
+    if a.layer and a.config and a.layer in (1, 2, 3, 4, 5, 6):
         try:
             import apply_config as AC
             ends, fixed = AC.config_fixed(a.layer, a.config)
@@ -1352,11 +1472,12 @@ def main():
                 if outside:
                     print(f"❌ 有 {len(outside)} 格不在该构型里：{outside}")
                     print("   → 格点或行列错位，这张读数**不可用**，请重新标定（别继续求解）")
+                    gate_failed = True
                 else:
                     print("✅ 所有读到的格子都在构型内 → 可以进入求解")
         except Exception as exc:
             print(f"!! 自检跳过：{exc}")
-    return 0
+    return 2 if gate_failed else 0
 
 
 if __name__ == "__main__":

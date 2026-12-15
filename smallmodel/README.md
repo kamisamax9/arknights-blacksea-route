@@ -24,9 +24,9 @@
 
    | 工具名 | 绑定 | 说明 |
    |---|---|---|
-   | `ask_user_question` | 透传给玩家 | 模式开关、理想源坐标、库存都从这里来 |
+   | `ask_user_question` | 透传给玩家 | 模式开关、理想源坐标、库存、各层必答问询都从这里来 |
    | `arknights_grab` | `tools/grab.py --scene`（需 adb+MuMu） | 取节点表；层数自动认 |
-   | `bs_route_plan` | `tools/observe.py … --explain`（或 `route.py --explain`） | **必须带 --explain**；observe/route 输出同一份文案，真源只有 route.py 一处 |
+   | `bs_route_plan` | `tools/observe.py … --explain`（或 `route.py --explain`） | **必须带 --explain**；透传 `--mode/--end-mode/--four-ending*/--three-ending*/--second-ending*/--right-zone/--right-dots/--joint/--no-must`；observe/route 输出同一份文案 |
 
    > 2026-10-29 起，普通 DSH 会话（完整 SKILL.md）与执行器走**同一份输出合同**：
    > 判词 + 转述文案逐字转达。SKILL.md 〇·六 输出门禁 = 本卡铁律的主路径版。

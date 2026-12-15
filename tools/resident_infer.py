@@ -72,7 +72,7 @@ def main():
     ap.add_argument("--hazard", default="凶戾", help="据点在图上显示成的类型关键字；空串=不过滤")
     a = ap.parse_args()
 
-    sc = json.load(open(a.scenario, encoding="utf-8"))
+    sc = json.load(open(a.scenario, encoding="utf-8-sig"))
     adj = collections.defaultdict(set)
     for e in sc["edges"]:
         u, v = tuple(e[0]), tuple(e[1])
@@ -97,7 +97,10 @@ def main():
         # 2026-10-29 修复：按**归一化后的基名**比对。旧代码 `"凶戾" in 类型` 在
         # 配额推断把凶戾定性成「普通作战」后必然找不到据点（派生名失明）。
         hz_target = _base(a.hazard)
-        hz = {q for q in cand if _base(nodes.get(q, "")) == hz_target}
+        # 配额推断会把「未知的凶戾」改写成「普通作战」；默认 --hazard 凶戾 时
+        # 据点仍可能落在被改写后的格上，所以两者都算同一凶戾族。
+        _hz_family = {"凶戾", "作战"} if hz_target == "凶戾" else {hz_target}
+        hz = {q for q in cand if _base(nodes.get(q, "")) in _hz_family}
         print(f"再与「{a.hazard}」（基名 {hz_target}）求交 → {len(hz)} 个：")
         for q in sorted(hz):
             ds = " / ".join(str(d.get(q, "-")) for d in dists)

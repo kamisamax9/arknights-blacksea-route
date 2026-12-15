@@ -263,36 +263,87 @@ def pick_device(adb, explicit=""):
     return dev
 
 
+def _valid_png_shot(path):
+    """截图成功判据：够大 + PNG 魔数（+ 能解码就 verify）。"""
+    try:
+        if os.path.getsize(path) < 10000:
+            return False
+        with open(path, "rb") as f:
+            if f.read(8) != b"\x89PNG\r\n\x1a\n":
+                return False
+        try:
+            from PIL import Image
+            with Image.open(path) as im:
+                im.verify()
+        except ImportError:
+            pass                       # 没装 Pillow 时至少过魔数/大小两关
+        except Exception:
+            return False
+        return True
+    except OSError:
+        return False
+
+
 def capture(adb, device, out_path, retries=2):
     """截图。先 exec-out（二进制直写，不经 shell 管道，避免 PNG 损坏）；
-    失败再退回 `screencap -> pull`。"""
-    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    失败再退回 `screencap -> pull`。
+
+    2026-12-16：写临时文件 + 校验 PNG 后才 `os.replace` 到目标。
+    旧实现直接截断目标文件：失败时留下半截图/空文件且 mtime 是现在，会被旧图闸当成
+    「最新截图」；覆盖已有有效文件时还会把原图弄丢。
+    """
+    outdir = os.path.dirname(os.path.abspath(out_path))
+    os.makedirs(outdir, exist_ok=True)
     last = ""
+
+    def _tmp_path():
+        fd, p = tempfile.mkstemp(prefix=".shot-", suffix=".png", dir=outdir)
+        os.close(fd)
+        return p
+
     for attempt in range(max(1, retries)):
         if attempt:
             time.sleep(0.4)
+        tmp = tmp2 = None
         try:
-            with open(out_path, "wb") as f:
-                r = subprocess.run([adb, "-s", device, "exec-out", "screencap", "-p"],
-                                   stdout=f, stderr=subprocess.PIPE, timeout=60)
-            size = os.path.getsize(out_path) if os.path.exists(out_path) else 0
-            if r.returncode == 0 and size >= 10000:
+            tmp = _tmp_path()
+            try:
+                with open(tmp, "wb") as f:
+                    r = subprocess.run([adb, "-s", device, "exec-out", "screencap", "-p"],
+                                       stdout=f, stderr=subprocess.PIPE, timeout=60)
+            except Exception as e:
+                last = f"exec-out 异常：{e}"
+                r = None
+            size = os.path.getsize(tmp) if os.path.exists(tmp) else 0
+            if r is not None and r.returncode == 0 and _valid_png_shot(tmp):
+                os.replace(tmp, out_path)
                 return out_path
-            last = f"exec-out rc={r.returncode} size={size}"
-        except Exception as e:
-            last = f"exec-out 异常：{e}"
-        # 退路：写到设备再 pull
-        try:
-            _run([adb, "-s", device, "shell", "screencap", "-p", "/sdcard/_dsh_shot.png"], timeout=60)
-            r2 = subprocess.run([adb, "-s", device, "pull", "/sdcard/_dsh_shot.png", out_path],
-                                capture_output=True, timeout=60)
-            _run([adb, "-s", device, "shell", "rm", "-f", "/sdcard/_dsh_shot.png"], timeout=20)
-            size = os.path.getsize(out_path) if os.path.exists(out_path) else 0
-            if r2.returncode == 0 and size >= 10000:
-                return out_path
-            last += f"；pull rc={r2.returncode} size={size}"
-        except Exception as e:
-            last += f"；pull 异常：{e}"
+            if r is not None:
+                last = f"exec-out rc={r.returncode} size={size}"
+            # 退路：写到设备再 pull（同样先进临时文件，成功才替换目标）
+            try:
+                _run([adb, "-s", device, "shell", "screencap", "-p", "/sdcard/_dsh_shot.png"],
+                     timeout=60)
+                tmp2 = _tmp_path()
+                os.remove(tmp2)     # 让 adb pull 自己创建，避免已有空文件/覆盖语义不定
+                r2 = subprocess.run([adb, "-s", device, "pull", "/sdcard/_dsh_shot.png", tmp2],
+                                    capture_output=True, timeout=60)
+                _run([adb, "-s", device, "shell", "rm", "-f", "/sdcard/_dsh_shot.png"],
+                     timeout=20)
+                size2 = os.path.getsize(tmp2) if os.path.exists(tmp2) else 0
+                if r2.returncode == 0 and _valid_png_shot(tmp2):
+                    os.replace(tmp2, out_path)
+                    return out_path
+                last += f"；pull rc={r2.returncode} size={size2}"
+            except Exception as e:
+                last += f"；pull 异常：{e}"
+        finally:
+            for _p in (tmp, tmp2):
+                if _p and os.path.exists(_p):
+                    try:
+                        os.remove(_p)
+                    except OSError:
+                        pass
     raise SystemExit(
         f"❌ 截图失败（adb={adb} 设备={device}）：{last}\n"
         "   已知可行的处置顺序：\n"

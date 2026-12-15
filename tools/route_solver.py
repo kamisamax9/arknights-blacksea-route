@@ -45,6 +45,7 @@
 * 跳跃件也在传送范围内：跳到密道上同样会被传走。
 * 跳跃件只跳**未访问**的格子。
 """
+import argparse
 import json
 import os
 import sys
@@ -82,6 +83,9 @@ DEFAULT_VALUES = {
     # selftest 的「DEFAULT_VALUES 与 rules 对齐」现在按「层间恒定值必须相等」全表比对。
     "居民据点": 10, "狭路相逢": 10,
     "不期而遇": 2, "得偿所愿": 2, "秘境行商": 11, "诡意行商": 4, "先行一步": 2,
+    # 2026-12-16 补齐：LAYER_PRICES 里还有这两个键，旧兜底表漏掉 → 手写/旧 scenario
+    # 不写 values 时直接按 0 分算。取值取各层常见档（route/build 仍会按层覆盖）。
+    "诡秘": 5, "不期而遇线人": 10,
     # 三结局前置藏品已获取 → 每层一个不期而遇变「泪之聚落」：0 分、默认不进，可作 0 分中继
     # （2026-10-30 玩家口径；带徽章的失与得/无效验尸不改价，不单列）
     "泪之聚落": 0,
@@ -333,14 +337,23 @@ class Solver(object):
         # 补多少**必须走 rules.grant_ap()**：普通分队模式（sc["mode"]="普通分队"）
         # 树根不回复 AP，直接读 GRANT_AP 会凭空多 +2（2026-10-29 新增模式）。
         # 同一句里恢复终点模式（sc["end_mode"]="险路尽头" → final_type 收终点）。
-        R.set_mode(sc.get("mode"))
-        R.set_end_mode(sc.get("end_mode"))
-        # 2026-11-02 P0：分队/终点/四结局以前就重放了，但**三/五层问询没重放**——
-        # 同进程跑第二份 scenario 时，上一层「三结局=要且前置未获取」「二结局=要」会
-        # 悄悄接管这一份（不报错、只是按错的终点与定价算）。六项必须一起恢复。
-        R.set_three_ending(sc.get("three_ending"))
-        R.set_three_ending_pre(sc.get("three_ending_pre"))
-        R.set_second_ending(sc.get("second_ending"))
+        try:
+            R.set_mode(sc.get("mode"))
+            R.set_end_mode(sc.get("end_mode"))
+            # 2026-11-02 P0：分队/终点/四结局以前就重放了，但**三/五层问询没重放**——
+            # 同进程跑第二份 scenario 时，上一层「三结局=要且前置未获取」「二结局=要」会
+            # 悄悄接管这一份（不报错、只是按错的终点与定价算）。六项必须一起恢复。
+            R.set_three_ending(sc.get("three_ending"))
+            R.set_three_ending_pre(sc.get("three_ending_pre"))
+            R.set_second_ending(sc.get("second_ending"))
+            # 二层四结局问询（2026-10-30）：旧 scenario 没有这两个键 → None（旧口径兜底）；
+            # 定价与 final_type 已由建场景工具写死，这里只恢复状态供打印/复核。
+            R.set_four_ending(sc.get("four_ending"))
+            R.set_four_ending_pre(sc.get("four_ending_pre"))
+        except ValueError as exc:
+            # 直接读 scenario 的调用方（不是 route.py）也必须得到中文错误，
+            # 不能让 rules 的 ValueError 变成 traceback。
+            raise SystemExit("!! scenario 的模式/结局开关值非法：%s" % exc)
         # 缺 "mode" 键 = 无法区分「N16」与「忘写」。默认按 N16 算会让普通分队局
         # 白拿 树根 15 分 + 2 AP，所以喊一声（整进程只喊一次，免得 regress 刷屏）。
         if "mode" not in sc and not _MISSING_MODE_WARNED[0]:
@@ -348,13 +361,11 @@ class Solver(object):
             print("!! scenario 没写 \"mode\"（分队模式）→ 按默认 %s 求解。"
                   "普通分队局必须在场景里写 \"mode\": \"普通分队\"，"
                   "否则树根按 15 分且 +2 AP，预算会虚高。" % R.mode_label())
-        # 二层四结局问询（2026-10-30）：旧 scenario 没有这两个键 → None（旧口径兜底）；
-        # 定价与 final_type 已由建场景工具写死，这里只恢复状态供打印/复核。
-        R.set_four_ending(sc.get("four_ending"))
-        R.set_four_ending_pre(sc.get("four_ending_pre"))
         for q, t in self.nodes.items():
             g = R.grant_ap(t)
-            if g > 0 and q not in self.grants:
+            # 已走过/已领过的格（visited0）不能自动补回 grant：route.apply_visited 会
+            # 专门 pop 掉它，旧代码这里又补回来 → fmt/AP 校验/分阶段 _replay 重复发 AP。
+            if g > 0 and q not in self.grants and q not in self.visited0:
                 self.grants[q] = g
                 print(f"!! ({q[0]},{q[1]}) 是「{t}」但 grants 没配，已自动补 +{g} AP")
 
@@ -562,6 +573,14 @@ class Solver(object):
                     "!! 必走点 (%d,%d) 在图上却没有 bit（pcells 漏收了它）——"
                     "must 约束无法表达，属求解器内部错误" % q)
             self.must_mask |= 1 << b
+        # 一次踩密道会同时置位「源格 + 落点」两个 bit。若两端都是必走点，
+        # 一步就能覆盖 2 个 must；上面「一步最多覆盖 1 个新格」的剪枝对这种情况偏紧。
+        # 这里预存这种成对的 bit，剪枝时把下界放宽 1。
+        self._must_portal_pairs = tuple(
+            (1 << self.bit[a], 1 << self.bit[b])
+            for a, b in sorted({tuple(sorted((u, v))) for u, v in self.portal.items()})
+            if a in self.must and b in self.must
+            and a in self.bit and b in self.bit)
         # 走法预计算：把「只依赖位置/类型」的判断从热循环里搬出来（见 _precompute_moves）
         self._precompute_moves()
         self._ub_cache = {}              # (mask, k) -> 上界；命中率很高（同一个 mask 会被不同顺序重复访问）
@@ -724,7 +743,8 @@ class Solver(object):
                     if not it["free"] and q0 in self.adj.get(pos, ()):
                         continue
                     v = self.cell_value(land)
-                    tg.append((land, i, v, self.bit.get(q0, -1)))
+                    tg.append((land, i, v, self.bit.get(q0, -1),
+                               self.grants.get(land, 0)))
                 per[pos] = tuple(tg)
             self._item_tg.append(per)
 
@@ -787,21 +807,22 @@ class Solver(object):
             bonus = it.get("bonus", 0)
             name = it["name"]
             dc = unit_cost[k] if unit_cost else 0
-            for land, i, v, i_in in self._item_tg[k].get(pos, ()):
+            # 同一件道具的所有落点共用同一个「用掉一次」后的 items 元组；
+            # 旧代码在每个落点的内层循环里都重建 list(items) → tuple，白做十几次。
+            ni = items[:k] + (left - 1,) + items[k + 1:]
+            for land, i, v, i_in, gr in self._item_tg[k].get(pos, ()):
                 if i >= 0 and (mask >> i) & 1:
                     continue
                 if lf and i >= 0 and not bir[i] and (mask & rm):
                     continue                # 先左后右：同上
-                ni = list(items)
-                ni[k] = left - 1
                 nm = (mask | (1 << i)) if i >= 0 else mask
                 # 落到曲折密道上同样会强制传送：两端一起置位（同徒步分支）
                 if i_in >= 0 and i_in != i and not (mask >> i_in) & 1:
                     nm |= (1 << i_in)
                 out.append((v, land, name,
-                            ap - step + self.grants.get(land, 0) + bonus,
+                            ap - step + gr + bonus,
                             nm,
-                            (self._clamp_after(land, tuple(ni)) if has_clamp else tuple(ni)), dc,
+                            (self._clamp_after(land, ni) if has_clamp else ni), dc,
                             1 if (i < 0 or not (mm >> i) & 1) else 0))
         # 同分时**先走便宜的那步**：这样「贵而先到」的解不会先占住 best、
         # 把后面同分的廉价解挡在剪枝外面（2026-10-28）。
@@ -859,7 +880,14 @@ class Solver(object):
         分数最优性不受 B 影响：A 已经证明，B 只是锦上添花。
         """
         start_mask = 0
-        self.phase_stats = []       # 同一个 Solver 反复 run() 时不要串场
+        # 同一个 Solver 反复 run() 时不要串场：诊断/回落/候选/截断原因每次重来。
+        self.phase_stats = []
+        self.expanded = 0
+        self.alts = {}
+        self.must_dropped = False
+        self.must_uncovered = ()
+        self.cut_reason = None
+        self.last_cost = None
         for q in self.visited0:
             if q in self.bit:
                 start_mask |= 1 << self.bit[q]
@@ -867,8 +895,11 @@ class Solver(object):
         unit_cost = [self.cost_of.get(it["name"], 2) for it in self.items]
 
         if self.final is not None and self.final not in self.nodes:
-            print("!! final=%s 不在该构型的格子里，已忽略该约束" % (self.final,))
-            self.final = None
+            # 终点是硬约束：写错坐标时静默解除约束会输出一条「根本没到终点」的路线，
+            # 与 must 坐标写错的契约相反（且调用方会当成已满足终点）。
+            raise SystemExit(
+                "!! final=%s 不在该构型的格子里（拼写错？或右区没拼进来）。"
+                "不会忽略终点约束；请改 scenario 或 --final。" % (self.final,))
 
         def search(tie=False, seed=None, t_end=0.0, node_cap=None):
             """tie=False → 阶段A；tie=True → 阶段B（seed = 阶段A 的 (分, 路径, 价)）"""
@@ -882,6 +913,10 @@ class Solver(object):
                 st["cost"] = seed[2]
             memo = {}
             stack = []      # 路径用栈：每步 append/pop，只在更新最优解时复制一次（性能建议 3）
+            # 五层二结局的钳制格会把「用掉过几件」从 items 状态里抹平（>0 一律变 1），
+            # 所以 clamp 场景下同 key 不代表同 cost。阶段 B（比最省）必须把 cost 也纳入
+            # 支配关系；无 clamp 时 key 含 items 仍可推出 cost，保持旧快路径。
+            _cost_memo = bool(tie and self.clamp_at)
             # 2026-11-02：时间截止必须有**全局停止标志**。
             # 旧写法 `if t_end and not (_n & 1023) ... return` 只退出当次调用，其余
             # 1023/1024 个兄弟分支照常往下走 —— 实测 max_time=0.05 仍跑满 6.4M 节点、
@@ -983,15 +1018,25 @@ class Solver(object):
                     _extra_moves = self._extra_cache[items] = self.extra_moves(items)
                 if ap + _extra_moves <= 0:
                     return
-                _k = self.budget(mask, ap, _extra_moves)    # 还能走几步（乐观：含未踩 grant）
+                # 内联 budget()：每状态一次调用，千万级状态下函数调用开销实测约 3~5%。
+                _k = ap + _extra_moves
+                for _gb, _gv in self._grant_pairs:
+                    if _gb < 0 or not (mask >> _gb) & 1:
+                        _k += _gv
                 # 必走点剪枝：一步最多覆盖 1 个新格 → 差得太多就不可能凑齐
                 # （bit_count 是 3.10+ 的内建；旧的 bin(x).count("1") 要先生成字符串，
                 #  在千万级状态上是纯浪费，2026-11-02 换掉）
-                if _miss and _miss.bit_count() > _k:
-                    self.must_cuts += 1
-                    if PROFILE:
-                        st["must_cut"] += 1
-                    return
+                if _miss:
+                    _need = _miss.bit_count()
+                    # 密道两端同为必走点时，一步能覆盖 2 个 bit → 下界放宽（可采纳上界方向）
+                    for _b1, _b2 in self._must_portal_pairs:
+                        if (_miss & _b1) and (_miss & _b2):
+                            _need -= 1
+                    if _need > _k:
+                        self.must_cuts += 1
+                        if PROFILE:
+                            st["must_cut"] += 1
+                        return
                 _ub = tot + self.ub_k(mask, _k)
                 bs, bc = st["best"][0], st["cost"]
                 # 剪枝：阶段A 追平即剪；阶段B 追平时还要比道具价。EPS 不可省（见 docstring）
@@ -1011,11 +1056,20 @@ class Solver(object):
                     st["tie"] += 1
                 key = (pos, mask, ap, items)   # memo 按毛分支配：key 含 items ⇒ 同 key 同价
                 prev = memo.get(key)
-                if prev is not None and prev >= tot:
-                    if PROFILE:
-                        st["memo_cut"] += 1
-                    return
-                memo[key] = tot
+                if _cost_memo:
+                    if prev is not None:
+                        _pt, _pc = prev
+                        if _pt > tot + EPS or (abs(_pt - tot) <= EPS and _pc <= cost):
+                            if PROFILE:
+                                st["memo_cut"] += 1
+                            return
+                    memo[key] = (tot, cost)
+                else:
+                    if prev is not None and prev >= tot:
+                        if PROFILE:
+                            st["memo_cut"] += 1
+                        return
+                    memo[key] = tot
                 adjset = self.adj.get(pos, ())
                 # tie 传进 moves：阶段 B 的排序要按「道具价升序」（见 moves 的注释）
                 _mv = self.moves(pos, mask, ap, items, adjset, unit_cost, tie)
@@ -1039,8 +1093,10 @@ class Solver(object):
         _ta = time.monotonic()
         a = search(t_end=deadline, node_cap=node_limit)
 
-        # 必走点走不到 → 清掉约束回落重解，漏了哪些点由调用方显式告警（不装作没事）
-        if a["best"][0] < 0 and self.must_mask:
+        # 必走点走不到且搜索已穷尽 → 清掉约束回落重解，漏了哪些点由调用方显式告警。
+        # 如果搜索被时间/节点上限截断，不能据此放松 must（会把「没搜完」变成一条漏必走点的
+        # 路线，并洗掉 hit/cut_reason）。保留截断状态，让调用方判 ⏳ 未定。
+        if a["best"][0] < 0 and self.must_mask and not a["cut"]:
             self.must_dropped = True
             keep = self.must_mask
             self.must_mask = 0
@@ -1058,6 +1114,7 @@ class Solver(object):
         self.cut_reason = a.get("cut_reason")
         proven = (cost == 0)    # 没花道具时「最省」是平凡的，无需阶段B
         tried_b = False
+        _b_cut_reason = None
         # 阶段B：只在有道具可省、A 已证明最大毛分时跑，且**只用 A 剩下的预算**
         if tie_break and not hit and self.items and cost > 0:
             remain = (deadline - time.monotonic()) if deadline else 3.0
@@ -1069,6 +1126,7 @@ class Solver(object):
                            node_cap=min(node_limit, 3000000))
                 self.phase_stats.append(("B", b, time.monotonic() - _tb))
                 proven = not b["cut"]
+                _b_cut_reason = b.get("cut_reason") if not proven else None
                 # 同分比较必须带 EPS（浮点），否则更省解换不上来（见 docstring）
                 if (b["best"][0] > best[0] + EPS
                         or (abs(b["best"][0] - best[0]) <= EPS and b["cost"] < cost)):
@@ -1076,8 +1134,35 @@ class Solver(object):
                     cost = b["cost"]
         # 剪掉可避免的回头步（不丢分）：输出更短的同分路线，过路线校验
         best = [best[0], self._prune_cycles(best[1])]
+        # 剪环后按实际留下的路径重算道具价：旧代码只改 path 不改 cost，
+        # 一旦被删的环里含道具，last_cost/打印的「道具价」会高于路线真实花费。
+        _rem = [it["uses"] for it in self.items]
+        _new_cost = 0
+        for _q, _name, _g in best[1]:
+            if not _name:
+                continue
+            _idx = next((i for i, it in enumerate(self.items)
+                         if it["name"] == _name and _rem[i] > 0), None)
+            if _idx is None:
+                _new_cost += self.cost_of.get(_name, 2)
+            else:
+                _new_cost += self.cost_of.get(self.items[_idx]["name"], 2)
+                _rem[_idx] -= 1
+        if _new_cost != cost:
+            cost = _new_cost
+            # 剪环后的路径比已证明的最省还便宜，说明原证明没覆盖这条剪环解；
+            # 不能继续声称已证明，交给调用方按「未证最省」展示。
+            proven = False
         # 必走点覆盖情况（回落时用来告警）
         covered = {q for q, _it, _g in best[1]}
+        # 踩密道时路径只记落点，源格同样算「走到过」；否则 must 在源格时会误报未覆盖。
+        _prev = self.start
+        for _q, _it, _g in best[1]:
+            _o = self.portal.get(_q)
+            if (_o is not None and _o != _q
+                    and _prev in self.adj.get(_o, ())):
+                covered.add(_o)
+            _prev = _q
         self.must_uncovered = tuple(sorted(self.must - covered))
         # 迷藏不再有 ε：橡果的 12 分是**真实分**，已经并进 cell_values（见文件头注释）。
         # 命中数按「橡果格或其传送对端被踩过」算（带橡果的密道：踩任一端都拿到了）。
@@ -1089,7 +1174,8 @@ class Solver(object):
         self.acorn_hits = len(_hit)
         clean = round(best[0], 6)
         self.last_cost = {"score": clean, "cost": cost,
-                          "tie_phase": tried_b, "cost_proven": proven}
+                          "tie_phase": tried_b, "cost_proven": proven,
+                          "tie_cut_reason": _b_cut_reason}
         return clean, best[1], hit
 
     def fmt(self, path):
@@ -1111,7 +1197,8 @@ class Solver(object):
         lines = []
         for q, name, g in path:
             cost = 0 if (name in free_names) else 1
-            gain = 0 if q in granted_seen else self.grants.get(q, 0)
+            gain = (0 if (q in granted_seen or q in self.visited0)
+                    else self.grants.get(q, 0))
             granted_seen.add(q)
             ap = ap - cost + gain + bonus_of.get(name, 0)
             tag = name or "走"
@@ -1235,34 +1322,60 @@ def main():
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help"):
         print(__doc__)
-        return
-    if args[0] == "--check":
-        if len(args) < 3:
-            print("用法：python route_solver.py --check \"0,1;0,0\" scenario.json")
-            raise SystemExit(2)
-        sc = _load_or_die(args[2])
-        pts = [tuple(map(int, s.split(","))) for s in args[1].split(";")]
+        return 0
+    ap = argparse.ArgumentParser(
+        prog="route_solver.py", description="黑流树海 逐层路线穷举 / 校验器（--help 看顶部详细说明）")
+    ap.add_argument("scenario", nargs="?")
+    ap.add_argument("--check", metavar="COORDS",
+                    help='只校验步行路径（如 "0,1;0,0"），不求解')
+    ap.add_argument("--ban", default="", help="禁掉若干格子，分号分隔，如 9,3;8,2")
+    ap.add_argument("--slack", type=int, default=0)
+    ap.add_argument("--alts", type=int, default=0)
+    ap.add_argument("--max-time", dest="max_time", type=float, default=30.0)
+    ap.add_argument("--node-limit", dest="node_limit", type=int, default=20000000)
+    ap.add_argument("--no-tie-break", dest="no_tie_break", action="store_true")
+    ap.add_argument("--profile", action="store_true")
+    ap.add_argument("--no-must", dest="no_must", action="store_true")
+    a = ap.parse_args(args)
+    if a.check is not None:
+        if not a.scenario:
+            ap.error("--check 还需要一个 scenario.json 位置参数")
+        sc = _load_or_die(a.scenario)
+        try:
+            pts = [_xy(s) for s in a.check.split(";") if s.strip()]
+        except (ValueError, TypeError) as exc:
+            print("路径坐标格式不对：%s（正确写法 \"c,r;c,r\"）" % exc)
+            return 2
+        if not pts:
+            print("路径为空：正确写法 \"c,r;c,r\"")
+            return 2
         ok, log = check_path(sc, pts)
         print("路径校验:", "通过" if ok else "**不通过**")
         for line in log:
             print("  " + line)
-        return
-    sc = _load_or_die(args[0])
+        return 0 if ok else 1
+    if not a.scenario:
+        ap.error("缺少 scenario.json 位置参数")
+    sc = _load_or_die(a.scenario)
 
     # [临时停用前置校验做对照]
     ban = ()
-    if "--ban" in args:
-        ban = [tuple(map(int, s.split(","))) for s in args[args.index("--ban") + 1].split(";")]
-    slack = int(args[args.index("--slack") + 1]) if "--slack" in args else 0
-    alts = int(args[args.index("--alts") + 1]) if "--alts" in args else 0
-    max_time = float(args[args.index("--max-time") + 1]) if "--max-time" in args else 30.0   # 默认 30s 封顶，撞到就交已找到的最好解
-    node_limit = int(args[args.index("--node-limit") + 1]) if "--node-limit" in args else 20000000
+    if a.ban:
+        try:
+            ban = [_xy(s) for s in a.ban.split(";") if s.strip()]
+        except (ValueError, TypeError) as exc:
+            print("--ban 坐标格式不对：%s（正确写法 \"c,r;c,r\"）" % exc)
+            return 2
+    slack = a.slack
+    alts = a.alts
+    max_time = a.max_time
+    node_limit = a.node_limit
     # 只要分数、不做同分比价（省掉第二阶段；重层快 10s 左右）
-    tie_break = "--no-tie-break" not in args
+    tie_break = not a.no_tie_break
     # 搜索诊断：只影响打印，不影响任何判据（计数本身在热循环里按 PROFILE 开关跳过）
-    PROFILE = "--profile" in args
+    PROFILE = a.profile
     # 忽略 scenario 里的必走点（对照实验用：看「不管必走点」的最优解长什么样）
-    if "--no-must" in args:
+    if a.no_must:
         sc["must"] = []
     t0 = time.time()
     s = Solver(sc, ban)
@@ -1327,7 +1440,7 @@ def main():
     bonus_of = {it["name"]: int(it.get("bonus", 0)) for it in s.items}
     spent = 0
     for q, item, _cov in path:
-        if q in s.grants:
+        if q in s.grants and q not in s.visited0:
             triggered[q] = s.grants[q]
         spent += 0 if (item in free_names) else 1
     granted = sum(triggered.values())

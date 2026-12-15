@@ -19,6 +19,7 @@ scenario.json 需要：`edges`、`start`；`nodes` 里标了「诡秘」/「凶�
 import argparse
 import collections
 import json
+import re
 import sys
 
 try:
@@ -133,20 +134,33 @@ def main():
     ap.add_argument("--dist-from", default="",
                     help='计算距离的基准格，默认用 scenario 的 start。距离表规定是「距本层起点」，中途重算时必须显式给起点的坐标')
     ap.add_argument("--revealed", default="",
-                    help='已探明的格，如 "2,2=先行一步,4,2=诡秘"（跨类型推断必需）')
+                    help='已探明的格，如 "2,2=先行一步;4,2=诡秘"（跨类型推断必需）')
     a = ap.parse_args()
 
     revealed = set()
-    for part in a.revealed.split(","):
-        if "=" in part:
-            revealed.add(part.split("=", 1)[1].strip())
+    # 与 infer.py 同一解析：坐标里的逗号不能被当成分隔符（旧代码把 "2,2=先行一步" 切碎）。
+    for m in re.finditer(r"(\d+)\s*,\s*(\d+)\s*=\s*([^;,]+)", a.revealed or ""):
+        revealed.add(m.group(3).strip())
 
-    sc = json.load(open(a.scenario, encoding="utf-8"))
+    sc = json.load(open(a.scenario, encoding="utf-8-sig"))
     base_pos = sc["start"]
     if a.dist_from:
         base_pos = [int(v) for v in a.dist_from.split(",")]
     dist = bfs(sc["edges"], base_pos)
     nodes = sc.get("nodes", {})
+    _name = str(sc.get("name", "")) + " " + str(sc.get("config", ""))
+    if a.layer == 5 and "L8" in _name.upper():
+        _lm = 8
+    else:
+        _lm = {1: 4, 2: 4, 3: 6, 4: 7, 5: 9, 6: 5}.get(a.layer, 99)
+    try:
+        _layer_vals = R.layer_values(a.layer)
+    except Exception:
+        _layer_vals = {}
+
+    def _val(t):
+        # 与求解器同一份分层定价；静态 VAL 只是 R 不可用时的兜底。
+        return _layer_vals.get(t, VAL.get(t, 0))
 
     rows = []
     no_band = a.layer not in DIST
@@ -156,6 +170,8 @@ def main():
         if _base(typ) not in ("诡秘", "凶戾"):
             continue
         x, y = map(int, key.split(","))
+        if x > _lm:
+            continue                    # 右区固定构成另计，不拿左区距离带/当量估
         d = dist.get((x, y))
         if d is None:
             rows.append((key, typ, None, [], 0, 0, ""))
@@ -169,9 +185,9 @@ def main():
             if lonely:
                 hint += f"  ★本层一次性类型仅剩 {lonely}（全层最多一格）→ 优先按它估值"
             cs = rest or cs
-        vals = [VAL[t] for t in (cs or [])] or [0]
-        lo = min(RANGE[t][0] for t in cs) if cs else 0
-        hi = max(RANGE[t][1] for t in cs) if cs else 0
+        vals = [_val(t) for t in (cs or [])] or [0]
+        lo = min(vals)
+        hi = max(vals)
         rows.append((key, typ, d, cs, round(sum(vals) / len(vals), 2), (lo, hi), hint))
 
     rows.sort(key=lambda r: (r[1], -(r[4] if isinstance(r[4], float) else 0)))

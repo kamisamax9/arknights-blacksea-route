@@ -58,17 +58,24 @@ def iconness(g, ii):
     """内盘均值 − 外环均值（外环 = 大框均值去掉小框）"""
     H, W = g.shape
     out = np.zeros((H, W), dtype=np.float32)
-    a = box_sum(ii, 0, 0, 2 * R_IN + 1, 2 * R_IN + 1)
-    _ = a
-    for y in range(R_OUT, H - R_OUT):
-        ys0, ys1 = y - R_IN, y + R_IN + 1
-        yo0, yo1 = y - R_OUT, y + R_OUT + 1
-        for x in range(R_OUT, W - R_OUT):
-            xs0, xs1 = x - R_IN, x + R_IN + 1
-            xo0, xo1 = x - R_OUT, x + R_OUT + 1
-            inner = box_sum(ii, xs0, ys0, xs1, ys1) / ((xs1 - xs0) * (ys1 - ys0))
-            outer_all = box_sum(ii, xo0, yo0, xo1, yo1) / ((xo1 - xo0) * (yo1 - yo0))
-            out[y, x] = inner - outer_all
+    # 2026-12-16 性能：原来对地图区每个像素跑一次 Python 双重循环（QHD 图约 150 万次），
+    # 单张截图 4.5s。积分图本来就能 O(1) 查框和，把「逐像素查表」整体向量化即可，
+    # 数值口径不变（同样的 R_IN/R_OUT 方框、同样的整数边界）。
+    y0, y1 = R_OUT, H - R_OUT
+    x0, x1 = R_OUT, W - R_OUT
+    if y1 <= y0 or x1 <= x0:
+        return out
+    ys = np.arange(y0, y1)
+    xs = np.arange(x0, x1)
+
+    def _mean(rad):
+        iy0, iy1 = ys - rad, ys + rad + 1
+        ix0, ix1 = xs - rad, xs + rad + 1
+        s = (ii[np.ix_(iy1, ix1)] - ii[np.ix_(iy0, ix1)]
+             - ii[np.ix_(iy1, ix0)] + ii[np.ix_(iy0, ix0)])
+        return s / float((2 * rad + 1) ** 2)
+
+    out[y0:y1, x0:x1] = _mean(R_IN) - _mean(R_OUT)
     return out
 
 
@@ -102,7 +109,7 @@ def fit_lattice(resp, cols, rows, x_lo=0, x_hi=0, y_lo=0, y_hi=0):
     bounded = (x_hi > x_lo) and (y_hi > y_lo)
     win = (x_lo, x_hi, y_lo, y_hi) if bounded else None
 
-    def _stage(src):
+    def _stage(src, apply_win=True):
         """在给定响应图上做两级搜索，返回 best2 或 None。"""
         h2, w2 = src.shape
         img = Image.fromarray(np.clip(src, 0, 255).astype(np.uint8))
@@ -117,7 +124,7 @@ def fit_lattice(resp, cols, rows, x_lo=0, x_hi=0, y_lo=0, y_hi=0):
                     sm = _score_map(small, cols, rows, dx, dy)
                     if sm is None or sm.size == 0:
                         continue
-                    if win is not None:
+                    if apply_win and win is not None:
                         # 锚点窗口（真实坐标 → 当前缩放坐标），窗口外一律不参选
                         wx0, wx1 = max(0, win[0] // scale), min(sm.shape[1], max(0, win[1] // scale))
                         wy0, wy1 = max(0, win[2] // scale), min(sm.shape[0], max(0, win[3] // scale))
@@ -146,12 +153,14 @@ def fit_lattice(resp, cols, rows, x_lo=0, x_hi=0, y_lo=0, y_hi=0):
         cdx = max(3, best[3] // 4)
         cdy = max(3, best[4] // 4)
         best2 = None
-        for dx in range(max(10, cdx - 4), max(10, cdx - 4) + 9):
-            for dy in range(max(10, cdy - 4), max(10, cdy - 4) + 9):
+        # 细化在 1/4 缩略图上搜索：80px 最小间距 = 20（旧代码按 10 钳，会下探到 40px，
+        # 把 126~222px 的实测格距挤成半格距；coarse 的 10 在 scale8 下才是 80px）。
+        for dx in range(max(20, cdx - 4), max(20, cdx - 4) + 9):
+            for dy in range(max(20, cdy - 4), max(20, cdy - 4) + 9):
                 sm = _score_map(fine, cols, rows, dx, dy)
                 if sm is None or sm.size == 0:
                     continue
-                if win is not None:
+                if apply_win and win is not None:
                     wx0, wx1 = max(0, win[0] // 4), min(sm.shape[1], max(0, win[1] // 4))
                     wy0, wy1 = max(0, win[2] // 4), min(sm.shape[0], max(0, win[3] // 4))
                     if wx1 <= wx0 or wy1 <= wy0:
@@ -174,7 +183,7 @@ def fit_lattice(resp, cols, rows, x_lo=0, x_hi=0, y_lo=0, y_hi=0):
     if best2 is None and bounded:
         # 窗口内无解（窗口给错/地图越出窗口）→ 回落全图，别把边界参数用成"一格都找不到"
         print(f"  ⚠️ 拟合窗口 x[{x_lo},{x_hi}) y[{y_lo},{y_hi}) 内无解，回落全图拟合")
-        best2 = _stage(resp)
+        best2 = _stage(resp, apply_win=False)      # 真正解除窗口，旧代码只是原地重跑
     off_x, off_y = (x_lo, y_lo) if bounded else (0, 0)
     if best2 is None:
         return None, None
@@ -207,6 +216,4 @@ def response_map(path):
     # 右上角「行动力」徽章会落在网格点上，屏蔽掉
     resp[: int(0.30 * H), int(0.88 * W):] = 0
     return resp
-
-
 

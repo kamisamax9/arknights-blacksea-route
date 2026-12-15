@@ -43,6 +43,13 @@ ADB_CANDIDATES = [
     r"D:\Program Files\Netease\MuMuPlayer-12.0\shell\adb.exe",
 ]
 
+# runs/ 只有**工作区根**这一份（与 observe.RUNS / sweep_runs.DEFAULT_RUNS 同源）。
+# 旧代码用 os.getcwd()：按 README `cd .dsh/skills/...` 后运行会把截图写到技能目录，
+# observe 的旧图闸/--latest 看不到它，还可能放行真正过期的另一份旧图。
+WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                              "..", "..", "..", ".."))
+RUNS = os.path.join(WORKSPACE_ROOT, "runs", "shots")
+
 
 # adb 的定位/设备选择/截图统一由 adb_find.py 负责（2026-10-29：observe.py 曾经自己
 # 硬编码 adb 路径，路径一换就抓不到图，于是退回旧截图——见 adb_find.py 头部注释）。
@@ -79,7 +86,8 @@ def crop_title(path):
     im = Image.open(path)
     W, H = im.size
     box = (int(0.30 * W), 0, int(0.72 * W), int(0.10 * H))
-    out = path.replace(".png", "_title.png")
+    base, _ext = os.path.splitext(path)
+    out = base + "_title.png"
     im.crop(box).save(out)
     return out
 
@@ -98,18 +106,28 @@ LAYER_GRID = {1: (5, 3), 2: (5, 4), 3: (11, 5), 4: (12, 5), 5: (14, 5), 6: (5, 4
 
 
 def _legacy_read_scene(path, cols, rows):
-    """老路径：按**给定** cols/rows 跑响应图拟合（无 OCR 时兜底）。"""
-    here = os.path.dirname(os.path.abspath(__file__))
-    cmd = [sys.executable, os.path.join(here, "read_scene.py"), path,
-           "--cols", str(cols), "--rows", str(rows)]
-    print("--- read_scene（按给定网格）---")
-    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    out2 = (r.stdout or "") + (r.stderr or "")
-    print(out2.rstrip())
-    m = re.search(r"检测到节点 (\d+) 个", out2)
-    n = int(m.group(1)) if m else 0
-    print(f"识别到 {n} 个节点（按给定网格 {cols}×{rows}）")
-    return n
+    """兜底：按**给定** cols/rows 跑 read_scene 库函数拟合（read_scene 已无 CLI）。
+
+    旧代码调用早已删除的 `read_scene.py --cols ...`：进程以 0 退出却什么都不做，
+    这里还静默返回 n=0 且 `read_board` 报成功。
+    """
+    print("--- read_scene（按给定网格，库调用）---")
+    try:
+        import read_scene as RS
+        import label_ocr as LO
+        resp = RS.response_map(path)
+        gx, gy = RS.fit_lattice(resp, cols, rows)
+        if gx is None:
+            print("!! read_scene 拟合失败（响应图上找不到可行格点）")
+            return 0
+        labels = LO.read_image(path)
+        grid = LO.assign(labels, sorted(gx), list(reversed(gy)), cols, rows)
+        n = len(grid)
+        print(f"识别到 {n} 个节点（按给定网格 {cols}×{rows}）")
+        return n
+    except Exception as exc:
+        print(f"!! read_scene 库调用失败：{exc}")
+        return 0
 
 
 def _board_python():
@@ -120,6 +138,16 @@ def _board_python():
     返回命令前缀 list（如 [sys.executable] 或 ['py', '-3']），找不到返回 None。
     """
     import glob
+    probe = "import numpy, PIL, rapidocr_onnxruntime"
+    # pyenv 提示可设置 ARKNIGHTS_PYTHON 指定解释器；grab 也必须真的消费它。
+    env_py = os.environ.get("ARKNIGHTS_PYTHON", "").strip()
+    if env_py:
+        try:
+            r = subprocess.run([env_py, "-c", probe], capture_output=True, timeout=90)
+            if r.returncode == 0:
+                return [env_py]
+        except Exception:
+            pass
     # 快路径：本进程就能 import（省掉一次子进程 + 一次重复加载 onnxruntime）
     try:
         import numpy  # noqa: F401
@@ -129,7 +157,6 @@ def _board_python():
     except Exception:
         pass
 
-    probe = "import numpy, PIL, rapidocr_onnxruntime"
     cands = [["python"], ["python3"], ["py", "-3"]]
     for base in (os.environ.get("LOCALAPPDATA"), os.environ.get("PROGRAMFILES"),
                  os.environ.get("PROGRAMFILES(X86)")):
@@ -214,7 +241,8 @@ def read_board(path, a):
         print("   层数认不出就不猜——确认画面停在地图上，或手传 --layer 覆盖。")
         return False, 0, 0, 0
     print("   按给定网格读（兜底）")
-    return True, _legacy_read_scene(path, cols, rows), cols, rows
+    n = _legacy_read_scene(path, cols, rows)
+    return (n > 0), n, cols, rows
 
 
 
@@ -263,10 +291,13 @@ def main():
     dev = pick_device(adb, a.device)        # 空列表时自动 connect 常见模拟器端口
     devs = list_devices(adb)
     ts = time.strftime("%Y%m%d-%H%M%S")
-    out = a.out or os.path.join(os.getcwd(), "runs", "shots", f"{ts}.png")
+    os.makedirs(RUNS, exist_ok=True)
+    out = a.out or os.path.join(RUNS, f"{ts}.png")
     capture(adb, dev, out)
+    unstable = False
     if a.pair:
-        tmp = out.replace(".png", "_b.png")
+        base, _ext = os.path.splitext(out)
+        tmp = base + "_b.png"
         time.sleep(0.35)
         capture(adb, dev, tmp)
         d = _diff(out, tmp)
@@ -275,6 +306,7 @@ def main():
             os.remove(tmp)
         else:
             print(f"稳定检测 : 差异 {d:.2f} → 画面在动！，建议等动画结束重截（已保留两张：{os.path.basename(out)} / {os.path.basename(tmp)}）")
+            unstable = True
     size = os.path.getsize(out)
     print(f"adb      : {adb}")
     print(f"device   : {dev}" + (f"（共 {len(devs)} 个）" if len(devs) > 1 else ""))
@@ -291,11 +323,15 @@ def main():
         print(f"界面判断 : 中央均值 {brightness:.0f} / p90 {p90:.0f} -> 不是战斗地图界面"
               f"（地图应 均值<60 且 p90 在 25~110）")
         print(f"           {hint}。等回到地图那一屏再让我截。")
-        return
+        return 3
     print(f"界面判断 : 中央均值 {brightness:.0f} / p90 {p90:.0f} -> 像战斗地图 [OK]")
 
     if not a.scene:
-        return
+        return 0
+
+    if unstable:
+        print("!! 画面在动（稳定检测未通过）——不拿转场中的半截图做场景识别；请等地图静止后重截")
+        return 3
 
     ok, n, cols, rows = read_board(out, a)
     if not ok:
@@ -313,6 +349,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
-
-
+    sys.exit(main())

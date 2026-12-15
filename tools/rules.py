@@ -1117,6 +1117,7 @@ def _clean(name):
 # ---------------------------------------------------------------------------
 MAX_USES = 99
 MAX_BONUS = 99
+MAX_COST = 100000       # 道具价上限（防手写 scenario 的离谱/负 cost 破坏两阶段最省证明）
 
 
 class BadItem(Exception):
@@ -1187,6 +1188,10 @@ def validate_item(ent):
         _as_int(ent["uses"], "「%s」的 uses（剩余次数）" % nm, 0, MAX_USES)
     if "bonus" in ent:
         _as_int(ent["bonus"], "「%s」的 bonus（额外行动力）" % nm, 0, MAX_BONUS)
+    if "cost" in ent:
+        # cost 可由 scenario 覆盖；不校验时负数会让阶段 B 的「已花 >= 当前最省」剪枝失效，
+        # 字符串则在 cost + dcost 处直接 TypeError。
+        _as_int(ent["cost"], "「%s」的 cost（消耗权重）" % nm, 0, MAX_COST)
     for f, label in (("only", "only（只能落的类型）"),
                      ("exclude", "exclude（不能落的类型）")):
         if f in ent:
@@ -1362,6 +1367,9 @@ def normalize_item(ent):
         raise UnknownItem("%s 的 cov「%s」不在 %s 里" % (out["name"], out["cov"], COVS))
     out["uses"] = _as_int(out.get("uses", 1),
                           "「%s」的 uses（剩余次数）" % out["name"], 0, MAX_USES)
+    if "cost" in out:
+        out["cost"] = _as_int(out["cost"], "「%s」的 cost（消耗权重）" % out["name"],
+                              0, MAX_COST)
     for f in ("only", "exclude"):
         if out.get(f) is None and d.get(f):
             out[f] = list(d[f])

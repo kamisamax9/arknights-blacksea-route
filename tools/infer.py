@@ -19,6 +19,7 @@
 import argparse
 import collections
 import json
+import re
 import sys
 
 try:
@@ -111,10 +112,10 @@ def main():
     dist = bfs(sc["edges"], base)
 
     rev = {}
-    for part in a.revealed.split(","):
-        if "=" in part:
-            k, v = part.split("=", 1)
-            rev[k.strip()] = v.strip()
+    # 2026-12-16 修：旧代码按逗号 split，`3,0=应急助力,2,4=羽瞰点` 会被坐标里的逗号切碎，
+    # 键变成 "0"/"4"。这里用正则识别「c,r=类型」，条目之间可用 , 或 ; 分隔。
+    for m in re.finditer(r"(\d+)\s*,\s*(\d+)\s*=\s*([^;,]+)", a.revealed or ""):
+        rev[f"{m.group(1)},{m.group(2)}"] = m.group(3).strip()
     for k, v in rev.items():
         nodes[k] = v
     # 已探明 = 命令行给的 + 场景文件里已经写成具体类型的。
@@ -132,11 +133,19 @@ def main():
     inside = lambda t, d: (d is not None and t in band and d >= band[t][0]
                            and (band[t][1] is None or d <= band[t][1]))
 
+    # 右区固定构成另计，不能拿左区的距离带/数量表去套右区「右区凶戾/右区诡秘」。
+    _name = str(sc.get("name", "")) + " " + str(sc.get("config", ""))
+    if a.layer == 5 and "L8" in _name.upper():
+        _lm = 8
+    else:
+        _lm = {1: 4, 2: 4, 3: 6, 4: 7, 5: 9, 6: 5}.get(a.layer, 99)
     unknown_urgent, unknown_myst = [], []
     for k, t in sorted(nodes.items()):
         if "," not in k:
             continue
         x, y = map(int, k.split(","))
+        if x > _lm:
+            continue                # 右区格固定构成，不参与左区配额/距离带推断
         if _base(t) == "凶戾":
             unknown_urgent.append(((x, y), dist.get((x, y))))
         elif _base(t) == "诡秘":

@@ -9,6 +9,7 @@
 import importlib.util
 import os
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -154,6 +155,67 @@ def main():
         check(onlab11 is False, f"不判定为「站在带标签节点上」（实际 {onlab11}）")
         check(cands11 and cands11[0] == (1, 1),
               f"第一名是 (1,1)（实际 {cands11[0] if cands11 else None}）")
+
+    print("== 12. 小人像素总闸 40 会漏掉 34–36px 小人（旧口径） ==")
+    a12 = np.zeros((864, 1920, 3), dtype=np.uint8)
+    a12[473:479, 955:961] = (255, 240, 90)          # 6×6 = 36px < 旧总闸 40
+    ev12 = L._sprite_evidence(Image.fromarray(a12), G10, GY10_TD, None)
+    cands12 = L.detect_start_candidates(Image.fromarray(a12), G10, GY10_TD)
+    check(ev12 is not None and len(ev12[0]) == 36, "36px 小人通过像素证据（旧代码返回 None）")
+    check(bool(cands12), f"36px 小人仍能给出起点候选（实际 {cands12[:2]}）")
+
+    print("== 13. 空地圆点必须校验外圈背景（旧裁片 ring 永远为空） ==")
+    def _dot_img(bright_bg):
+        arr = np.full((160, 160, 3), 20, dtype=np.uint8)
+        yy, xx = np.mgrid[0:160, 0:160]
+        rr = np.sqrt((xx - 80.0) ** 2 + (yy - 80.0) ** 2)
+        arr[(rr >= 2) & (rr <= 5)] = 120             # 小亮点（max 在 DOT 区间、中心不实心）
+        if bright_bg:
+            arr[(rr >= 15) & (rr <= 26)] = 200       # 外圈亮背景 → 不该判空地圆点
+        return Image.fromarray(arr)
+    dark_dot = L.cell_dot_score(_dot_img(False), 80, 80, 100)
+    bright_dot = L.cell_dot_score(_dot_img(True), 80, 80, 100)
+    check(dark_dot[0] > 0 and dark_dot[3] < 45, f"暗底小圆点命中（score={dark_dot[0]:.2f}, bg={dark_dot[3]:.0f}）")
+    check(bright_dot[0] == 0.0 and bright_dot[3] > 45,
+          f"亮外圈必须被拒（score={bright_dot[0]:.2f}, bg={bright_dot[3]:.0f}）")
+
+    print("== 14. OCR 断字标签：先合并再 snap（旧合并分支是死代码） ==")
+    fd, tmp = tempfile.mkstemp(suffix=".png")
+    os.close(fd)
+    try:
+        Image.new("RGB", (1920, 864)).save(tmp)
+        real_raw = L._raw_ocr_result
+        L._raw_ocr_result = lambda _p: [
+            ([[300, 400], [360, 400], [360, 440], [300, 440]], "未知的", 0.9),
+            ([[365, 402], [440, 402], [440, 442], [365, 442]], "诡秘", 0.8),
+            ([[600, 400], [700, 400], [700, 440], [600, 440]], "作战", 0.99),
+        ]
+        merged = L.read_image(tmp)
+        txts = [x[2] for x in merged]
+        check(txts == ["未知的诡秘", "作战"], f"断字合并结果（实际 {txts}）")
+    finally:
+        L._raw_ocr_result = real_raw
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+    print("== 15. iconness 向量化与旧逐像素公式数值一致 ==")
+    import read_scene as RS
+    rng = np.random.default_rng(7)
+    g15 = rng.uniform(0, 255, (160, 180)).astype(np.float32)
+    ii15 = RS.integral(g15)
+    new15 = RS.iconness(g15, ii15)
+    old15 = np.zeros_like(g15)
+    for yy in range(RS.R_OUT, g15.shape[0] - RS.R_OUT):
+        for xx in range(RS.R_OUT, g15.shape[1] - RS.R_OUT):
+            inner = RS.box_sum(ii15, xx - RS.R_IN, yy - RS.R_IN,
+                               xx + RS.R_IN + 1, yy + RS.R_IN + 1) / ((2 * RS.R_IN + 1) ** 2)
+            outer = RS.box_sum(ii15, xx - RS.R_OUT, yy - RS.R_OUT,
+                               xx + RS.R_OUT + 1, yy + RS.R_OUT + 1) / ((2 * RS.R_OUT + 1) ** 2)
+            old15[yy, xx] = inner - outer
+    check(float(np.abs(new15 - old15).max()) < 1e-3,
+          f"最大差 {float(np.abs(new15 - old15).max()):.6f}（应 <1e-3）")
 
     print()
     if FAILS:

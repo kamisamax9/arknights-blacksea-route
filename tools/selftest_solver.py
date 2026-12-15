@@ -1281,15 +1281,16 @@ def t_default_values_match_rules():
         for k, v in prices.items():
             seen.setdefault(k, set()).add(v)
     drift = []
+    missing = sorted(k for k in seen if k not in dv)
     for k, vals in seen.items():
         if len(vals) != 1 or k not in dv:
             continue
         want = next(iter(vals))
         if abs(dv[k] - want) > 1e-9:
             drift.append(f"{k} 默认 {dv[k]:g} ≠ 各层恒定 {want:g}")
-    ok = not drift
-    return ok, ("DEFAULT_VALUES 与 LAYER_PRICES 恒定值一致" if ok
-                else "；".join(drift))
+    ok = not drift and not missing
+    return ok, ("DEFAULT_VALUES 与 LAYER_PRICES 恒定值一致、无缺键" if ok
+                else "；".join(drift + [f"缺兜底键：{missing}"]))
 
 
 def t_run_time_limit_really_stops():
@@ -1610,7 +1611,8 @@ def t_ending_types_and_mode_alias():
     try:
         _json.dump(sc, open(path, "w", encoding="utf-8"), ensure_ascii=False)
         r = _sp.run([sys.executable, os.path.join(HERE, "apply_config.py"), path,
-                     "--layer", "2", "--config", "4", "--end-mode", "险路尽头"],
+                     "--layer", "2", "--config", "4", "--end-mode", "险路尽头",
+                     "--four-ending", "要", "--four-ending-pre", "未获取"],
                     capture_output=True, text=True, encoding="utf-8", errors="replace")
         out = _json.load(open(path, encoding="utf-8"))
         ok5 = (r.returncode == 0
@@ -2539,6 +2541,140 @@ def t_right_shape_dropped():
                        else f"无 dots：4 边 + 丢 {len(dropped1)} 条；有 dots：7 边 + dropped=[] ✅")
 
 
+def t_must_fallback_requires_exhausted():
+    """搜索被截断时不能把 must 回落成无约束解（「没搜完」≠「必走点走不到」）。
+
+    旧代码只要 best<0 就清 must 重搜，回落结果还会把 hit/cut_reason 洗成「已穷尽」；
+    node_limit=1 时 A 阶段必然截断，必须保留 hit 且不得标 must_dropped。
+    """
+    sc = {
+        "mode": "文明开化", "end_mode": "全程追猎",
+        "edges": [[[0, 0], [1, 0]]],
+        "nodes": {"0,0": "起点", "1,0": "安全的角落"},
+        "start": [0, 0], "ap": 1, "must": [[1, 0]],
+        "values": {"起点": 0, "安全的角落": 10},
+    }
+    s = RS.Solver(sc)
+    total, path, hit = s.run(max_time=5, node_limit=1, tie_break=False)
+    ok = (hit is True and s.cut_reason == "node_limit"
+          and s.must_dropped is False and total < 0)
+    return ok, (f"total={total} hit={hit} cut={s.cut_reason} "
+                f"must_dropped={s.must_dropped}（应 True/未回落）")
+
+
+def t_bad_final_coordinates_error():
+    """final 坐标不在 nodes 里：必须报错，不能静默解除终点约束继续给路线。"""
+    sc = {
+        "mode": "文明开化", "end_mode": "全程追猎",
+        "edges": [[[0, 0], [1, 0]]],
+        "nodes": {"0,0": "起点", "1,0": "安全的角落"},
+        "start": [0, 0], "ap": 1, "final": [9, 9],
+        "values": {"起点": 0, "安全的角落": 10},
+    }
+    s = RS.Solver(sc)
+    try:
+        s.run(max_time=5, tie_break=False)
+    except SystemExit as e:
+        return ("final" in str(e)), f"已报错：{str(e)[:70]}"
+    return False, "final 不在节点表却没有报错（路线会漏掉终点）"
+
+
+def t_solve_scan_truncated_infeasible_not_infeasible():
+    """solve_scan：total<0 但同时被截断时不能标 INFEASIBLE（旧判断顺序反了）。"""
+    import solve_scan as SS
+    sc = {
+        "mode": "文明开化", "end_mode": "全程追猎",
+        "edges": [[[0, 0], [1, 0]]],
+        "nodes": {"0,0": "起点", "1,0": "安全的角落"},
+        "start": [0, 0], "ap": 1, "final": [1, 0],
+        "values": {"起点": 0, "安全的角落": 10},
+    }
+    s = RS.Solver(sc)
+    row = SS.run_tier(s, s.root_ub(), 1.0, node_limit=1)
+    ok = (row["cut_reason"] == "node_limit" and row["status"] == "NODE_LIMIT"
+          and row["proven"] is False)
+    return ok, f"status={row['status']} cut={row['cut_reason']} total={row['score']}"
+
+
+def t_solver_check_failure_exit_code():
+    """route_solver --check 不通过必须非 0 退出（自动化要用这只闸）。"""
+    import subprocess
+    sc_path = os.path.join(HERE, "examples", "L3-regression-73.json")
+    p = subprocess.run(
+        [sys.executable, os.path.join(HERE, "route_solver.py"),
+         "--check", "0,2;2,0", sc_path],
+        capture_output=True, text=True, encoding="utf-8", errors="replace")
+    return (p.returncode == 1), f"rc={p.returncode}（非法路径应 1）"
+
+
+def t_cost_field_validated():
+    """库存 cost 字段必须校验：负值/字符串会破坏阶段 B 的最省证明或直接 TypeError。"""
+    import rules as R
+    bad_ok = True
+    notes = []
+    for bad in (-5, "x", 1.5, True):
+        try:
+            R.normalize_item({"name": "标准引擎", "uses": 1, "cost": bad})
+            bad_ok = False
+            notes.append(f"{bad!r} 被放行")
+        except Exception:
+            pass
+    good = R.normalize_item({"name": "标准引擎", "uses": 1, "cost": "3"})
+    ok = bad_ok and good.get("cost") == 3
+    return ok, ("非法 cost 全部拦截，字符串 '3' 归一为 int 3"
+                if ok else "；".join(notes) or f"cost={good.get('cost')!r}")
+
+
+def t_must_portal_both_ends():
+    """密道两端都是必走点时，一步就能同时覆盖（旧剪枝按一步 1 格会误杀）。"""
+    sc = {
+        "mode": "文明开化", "end_mode": "全程追猎",
+        "edges": [[[0, 0], [1, 0]]],
+        "nodes": {"0,0": "起点", "1,0": "曲折密道", "5,0": "曲折密道"},
+        "start": [0, 0], "ap": 1,
+        "must": [[1, 0], [5, 0]],
+        "portals": [["1,0", "5,0"]],
+        "values": {"起点": 0, "曲折密道": 0},
+    }
+    s = RS.Solver(sc)
+    total, path, hit = s.run(max_time=5, tie_break=False)
+    ok = (not s.must_dropped and s.must_uncovered == () and not hit)
+    return ok, (f"must_dropped={s.must_dropped} uncovered={s.must_uncovered} "
+                f"path={[(q, n) for q, n, _g in path]}")
+
+
+def t_apply_config_gates_and_keeps_root():
+    """apply_config：二层缺四结局答案必须 exit 2；六层定点不得覆盖玩家树根。"""
+    import json as _json
+    import subprocess as _sp
+    import tempfile
+    fd, p2 = tempfile.mkstemp(suffix=".json")
+    os.close(fd)
+    fd, p6 = tempfile.mkstemp(suffix=".json")
+    os.close(fd)
+    try:
+        _json.dump({"nodes": {"2,0": "起点", "4,2": "险路尽头"},
+                    "start": [2, 0]}, open(p2, "w", encoding="utf-8"))
+        r2 = _sp.run([sys.executable, os.path.join(HERE, "apply_config.py"), p2,
+                      "--layer", "2", "--config", "4"],
+                     capture_output=True, text=True, encoding="utf-8", errors="replace")
+        _json.dump({"nodes": {"0,2": "树根", "4,3": "紧急作战"}},
+                   open(p6, "w", encoding="utf-8"), ensure_ascii=False)
+        r6 = _sp.run([sys.executable, os.path.join(HERE, "apply_config.py"), p6,
+                      "--layer", "6", "--config", "唯一"],
+                     capture_output=True, text=True, encoding="utf-8", errors="replace")
+        out6 = _json.load(open(p6, encoding="utf-8"))
+        ok = (r2.returncode == 2
+              and r6.returncode == 0 and out6["nodes"].get("0,2") == "树根")
+        return ok, f"二层缺答 rc={r2.returncode}（应 2）；六层树根={out6['nodes'].get('0,2')} rc={r6.returncode}"
+    finally:
+        for p in (p2, p6):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
 def _json_load(path):
     import json as _json
     return _json.load(open(path, encoding="utf-8"))
@@ -2642,6 +2778,14 @@ TESTS = [
     ("起点没检出 → 干净判错，不 traceback", t_start_missing_is_clean_error),
     ("--right-dots 报左区坐标要拦下（左区空地被当墙）", t_right_dots_left_zone_rejected),
     ("右区形状表：未报 dots 时「没接进来的边」要如实报", t_right_shape_dropped),
+    # ── 2026-12-16 审计：截断不回落 must / final 不静默忽略 / CLI 退出码 / 输入校验 ──
+    ("must 截断时不回落", t_must_fallback_requires_exhausted),
+    ("final 坐标不对要报错", t_bad_final_coordinates_error),
+    ("solve_scan 截断无解不标 INFEASIBLE", t_solve_scan_truncated_infeasible_not_infeasible),
+    ("--check 不通过非 0 退出", t_solver_check_failure_exit_code),
+    ("库存 cost 字段校验", t_cost_field_validated),
+    ("密道两端同为必走点一步覆盖", t_must_portal_both_ends),
+    ("apply_config 闸门与六层树根保留", t_apply_config_gates_and_keeps_root),
 ]
 
 

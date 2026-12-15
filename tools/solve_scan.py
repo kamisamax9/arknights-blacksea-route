@@ -140,7 +140,7 @@ def run_tier(s, ub, max_time, node_limit=20000000):
 
     bounded = total >= ub - SCORE_TOL
     proven = (not hit) or bounded
-    if total < 0:
+    if total < 0 and not hit:
         status = "INFEASIBLE"
     elif bounded:
         status = "OPTIMAL(达界)"
@@ -207,7 +207,7 @@ def main():
     if a.alts_budget < 0:
         ap.error("--alts-budget 不能为负")
 
-    base = json.load(open(a.scenario, encoding="utf-8"))
+    base = json.load(open(a.scenario, encoding="utf-8-sig"))
     raw_items = base.get("items") or []
     keep, removed = [], []
     for it in raw_items:

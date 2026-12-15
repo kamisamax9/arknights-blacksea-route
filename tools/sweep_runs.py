@@ -33,8 +33,10 @@ except Exception:
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_RUNS = os.path.abspath(os.path.join(HERE, "..", "..", "..", "..", "runs"))
 
-# 命名：L{层}-{构型}-{标签}.json   例 L4-L6-final.json / L2-c3-1535.json
-NAME_PATTERN = re.compile(r"^L([1-6])-([A-Za-z0-9]+)-[A-Za-z0-9_.]+\.json$", re.IGNORECASE)
+# 命名：L{层}-{构型}-{标签}.json   例 L4-L6-final.json / L2-c3-1535.json / L6-c源流-1535.json
+# 构型名列允许中文（六层「源流」「唯一」）；旧 ASCII 正则会把合法六层场景当杂文件删掉。
+NAME_PATTERN = re.compile(r"^L([1-6])-([A-Za-z0-9_\u4e00-\u9fff]+)-[A-Za-z0-9_.]+\.json$",
+                          re.IGNORECASE)
 
 # 判据不是「名字好不好看」，而是**同一层同一构型有没有堆多份**：
 # 一天的中间版本（v2/v3/v4/v5）留最新那份就够，其余的才是垃圾。

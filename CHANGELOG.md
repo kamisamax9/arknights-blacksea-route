@@ -4,7 +4,100 @@
 > 每次改动请在此追加一行，格式：`日期 ｜ 来源 ｜ 改了什么`。
 > 覆盖前先看这里，避免互相冲掉内容。
 >
-> **当前版本：V1.1（2026-11-02）** —— 发布说明见文末「V1.1」；下面按时间顺序追加逐条改动。
+> **当前版本：V1.2（2026-12-16）** —— 发布说明见文首「V1.2」审计条目；下面按时间顺序追加逐条改动。
+
+## V1.2 ｜ 2026-12-16 ｜ 全量审计会话 ｜ bug 修复 + 运行时性能优化（不做路线规划）
+
+### 一、求解器 / 规则（`route_solver.py`、`solve_scan.py`、`rules.py`）
+
+- **截断时不再悄悄回落 `must`**：A 阶段被时间/节点上限截断且 `best<0` 时保留
+  `hit/cut_reason` 与 must，交给入口判 `⏳ 未定`；只有搜索穷尽仍无解才回落。
+- **`final` 坐标不在节点表里直接报错**，不再打印一句警告后解除终点约束给路线。
+- **CLI 参数解析改用 argparse**：`--check` 不通过返回非 0；缺值/未知 flag 不再 traceback/静默忽略；
+  坐标统一走 `_xy`；`--ban` 支持分号多格。
+- **同分最省的道具价证明补漏**：`clamp_items_at` 场景的 memo 支配把 `cost` 一并比较；
+  阶段 B 截断写入 `last_cost["tie_cut_reason"]`；`_prune_cycles` 后按真实路径重算道具价。
+- **`DEFAULT_VALUES` 补上 `诡秘`、`不期而遇线人`**（旧表缺键时手写 scenario 会按 0 分算）；
+  selftest 从「只看恒定值」改为同时检查缺键。
+- **库存 `cost` 字段校验**（负数/字符串/浮点/布尔全部抛 `BadItem`），`normalize_item` 归一成 int。
+- **密道两端同为必走点**：`must` 剪枝按一步覆盖 2 个 bit 放宽，覆盖统计把传送源格也算走到。
+- Solver 重复 `run()` 重置候选/回落/截断/展开统计；非法 mode/end_mode 转中文 `SystemExit`；
+  `visited0` 不再被自动补回 grants，`fmt`/AP 校验也不重复计已领格。
+- `solve_scan`：截断无解不再标 `INFEASIBLE`；读 scenario 支持 UTF-8 BOM。
+- **性能**（语义不变）：走法枚举共用「用掉一次后的 items 元组」、道具落点预存 grant、
+  热路径内联 budget；L3-regression 5M 节点探针约 12–13s → 9.1s；全量 regress 54.4s → 41.6s。
+
+### 二、入口 / 建场 / 辅助工具
+
+- **六层树根不再被定点覆盖误杀**：`route.py` 的定点复核豁免玩家口报的树根；
+  `apply_config.py` 的定点覆写遇到旧值「树根」直接保留（否则六层标准输入必 ❌）。
+- **徽章检测失败真正进闸门**：`label_ocr.apply_badges()` 返回显式 `ok/error`；
+  字形模板缺失/导入或检测异常 → route 走 ❌（`--badge-none` 才降 ⚠️）、build 写 `INVALID`。
+- **右区空地圆点过滤收口**：route/build 只用 `right_zone` 过滤后的有效 dot；
+  左区/已有标签格的点判 ❌ 或剔除，不再写进 `block_except` / `cell_values=0`。
+- **滚动重算起点在右区**：先按「左区构型 + 图上右区格」校验，合法右区当前格不再被判构型外。
+- **入口空标签/坏输入**：route 少于 4 个标签直接 ❌（旧代码 `choose_lattice([])` traceback）；
+  `--visited` 格式错误升级为 ❌；五层二结局 + `--final` 不再误报「本次是全程追猎」；
+  起点表写盘失败不再炸判词。
+- **`observe.py`**：整图 OCR 一次 + 结果缓存（带 size/mtime_ns）供 observe→route 复用；
+  直接进程内调用 `route.main`（不再起子进程重复加载 onnxruntime/OCR）；标题复用整图顶部
+  文字 + `board_read` 模糊匹配；临时裁剪图改用系统 tempfile；新增
+  `--right-dots/--auto-dots/--joint/--no-must` 透传；`start-warned` 经 `--start-warned`
+  传给 route；输入/识别错误统一 exit 3（问询缺答仍 2）。
+- **`board_read.py`**：标题/标签共用一次整图 OCR；候选格全部有标签时不再静默猜起点。
+- **`apply_config.py`**：二层补四结局必答闸；支持五层（`--second-ending` / `--second-ending-node`，
+  与 build 共用 `second_ending_setup`）；六层树根保留；输出 final/clamp/cell_values。
+- **`infer.py` / `expect_by_distance.py`**：`--revealed` 改用正则解析（坐标内逗号不再切断键）；
+  辅助推断跳过右区格；`expect_by_distance` 当量改从 `rules.layer_values` 取；
+  `resident_infer` 的默认 `--hazard 凶戾` 同时匹配被配额改写的 `普通作战`。
+- **`sweep_runs.py`**：命名正则允许中文构型名（L6-c源流 / L6-c唯一 不再被当杂文件误删）。
+
+### 三、OCR / 像素 / 抓图
+
+- **`read_scene.iconness` 向量化**：单张示例图 `response_map` 约 4.5s → **0.097s**（逐像素结果与旧公式一致）；
+  `fit_lattice` 的窗口回落现在真正解除窗口，细化阶段不再突破 80px 最小格距。
+- **`label_ocr.read_image` 断字合并修复**：先按几何合并原始 OCR 框再 snap（旧代码先过滤词表，
+  合并分支永远死）；去掉单字碎片单独 snap 成「作战」的误报。OCR 结果按路径+size+mtime_ns 缓存。
+- **`_sprite_evidence`**：总闸 40→12（实测小人 34–36px）；连通域改 `find_objects`，并加单槽缓存
+  （align + 起点检测不再各算一遍）。
+- **`cell_dot_score`**：裁片扩到 2.6×rad，外圈背景（ring）终于真的被采样；亮背景不再误判空地圆点。
+- **`label_ocr` CLI**：`--cols/--rows` 给 `--layer` 时可省；三/四/五层不论是否 `--badges` 都按宽度判无右区；
+  自检覆盖五层，残差/越界失败返回非 0；`layer_dims(5,"L8")=(13,5)`；更新 `--badges` help。
+- **`pixel_probe._white_components`**：`find_objects` 局部取点替代每个连通域全图比较；
+  字形模板缺失抛错交给徽章失败闸门。
+- **`grab.py`**：默认截图目录改用工作区根（与 observe 旧图闸同源）；`crop_title` 用 splitext
+  （不再覆盖非 png 原图）；`--scene` 非地图/画面不稳退出非 0；兜底改调 `read_scene` 库函数；
+  `_board_python` 消费 `ARKNIGHTS_PYTHON`；`main` 用 `sys.exit(main())`。
+- **`adb_find.capture`**：改临时文件 + PNG 魔数/Pillow 校验 + `os.replace`，失败不留半截图/不毁旧图。
+
+### 四、文档同步
+
+- `SKILL.md` / `02` / `03`：二层小径例外=硬终点（与规则/代码一致）；五层终点补「3 个命运所指由二结局决定」；
+  右区存在条件统一为「四结局前置未获取或三结局前置已获取都无右区」；曲折密道/橡果例外；
+  五层左区凶戾公式标注「参考，工具当前按 1.5 兜底」；`--right-zone` 说明改为交叉核对；
+  更新 `DEFAULT_VALUES` 缺键说明。
+- `01` / `04`：求解器目标改回现行两段式（不是旧「净分×4−道具价」）；免 AP 件 AP=0 口径与代码一致。
+- `15`：死引用/旧分数 29→37/六层树根 N16=15；`22`：去掉手动 `--x0/--dx` 兜底与旧图标分类；
+  五层右区构成改 3 作战 + 5 诡秘 + 1 命运；`23`：四态交付条件与内置校验表更新。
+- `smallmodel/card_open.md` / `card_roll.md` / `README.md`：补二层四结局、三层无右区三结局、
+  五层二结局必答问询与参数；滚动卡补五栏与 `--visited`；`25`/`27`/`README`/`SKILL` 右区表述同步。
+- **README.md 重写为 V1.2 导览**：重排快速上手/输出契约/工具地图/状态字段/维护回归/FAQ，
+  补 V1.2 更新摘要与实测数据；`SKILL.md` 状态字段 `got` 更正为 `visited`；版本号升到 V1.2。
+
+### 五、验证
+
+- `selftest_solver` **93/93**（新增 7 条：must 截断不回落、final 坐标报错、solve_scan 截断状态、
+  `--check` 退出码、cost 校验、密道双必走点、apply_config 闸门与六层树根）；`rules.py --check` 36/36；
+  `selftest_lattice` 新增 4 组（36px 小人、圆点外圈、OCR 断字、iconness 数值一致）全过；
+  `selftest_observe` 19/19；`check_configs` 0 处；
+- `regress.py` 全量通过，定价指纹 `e7ac81b8` 不变，耗时 54.4s→约 42–43s；
+- 端到端（同机多次有波动）：`route.py` 示例约 3.8–4.8s（改前 7.2s）；`observe.py`（含自动认层+完整求解）示例图约 **3.6–5.0s**。
+
+### 六、仍待玩家裁定（未擅自改价/改规则）
+
+- 五层左区凶戾 `9m/k` 的 m 取法仍未实现（工具按 1.5 兜底）；
+- 六层普通作战 `rules.LAYER_PRICES[6]["作战"]=3` 与「三层起不走普通作战」的口径未统一；
+- 部分 references 历史举例中的五层紧急作战总数 1–3 / 2–5 仍不一致。
 
 ## 边表证据等级（总表，2026-11-02 起；改表或引用前先看这张）
 
@@ -4567,4 +4660,3 @@ docstring 还写着旧口径「右区空地是硬墙」——三处互相打架�
 
 `selftest_solver` 86/86 ✅、`regress.py` 全量 ✅（定价指纹 `e7ac81b8` 未变）、
 `rules.py --check` 36/36 ✅、`selftest_observe` 16/16 ✅、`selftest_lattice` ✅、`check_configs` 0 处。
-

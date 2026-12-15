@@ -31,10 +31,11 @@
      一律拒绝（--allow-stale 显式放行）。抓图失败时**不许**改用旧的 runs/shots 图。
 """
 import argparse
+import functools
 import os
 import re
-import subprocess
 import sys
+import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -49,6 +50,7 @@ import numpy as np                       # noqa: E402
 from PIL import Image                    # noqa: E402
 import label_ocr as LO                   # noqa: E402
 import build_scenario as BS              # noqa: E402
+import board_read as BR                  # noqa: E402
 import apply_config as AC                # noqa: E402
 import check_configs as CC               # noqa: E402
 import adb_find as AF                    # noqa: E402
@@ -56,6 +58,28 @@ import grab as G                         # noqa: E402  （只用 map_likeness，
 import rules as R                        # noqa: E402  （三/二层问询的状态与校验）
 
 RUNS = os.path.abspath(os.path.join(HERE, "..", "..", "..", "..", "runs", "shots"))
+
+
+class InputError(SystemExit):
+    """可读的输入/识别失败（不是 traceback）。exit_code 由 CLI 装饰器转成退出码。
+
+    继承 SystemExit 是为了兼容自检里 `except SystemExit` + `str(e)` 的断言；
+    不把 int 塞给 SystemExit.code，所以 str(e) 仍是消息文本。
+    """
+    def __init__(self, msg, code=3):
+        super().__init__(msg)
+        self.exit_code = int(code)
+
+
+def _cli_exit_codes(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except InputError as exc:
+            print(str(exc))
+            return exc.exit_code
+    return wrapper
 
 # 旧图闸：截图超过这么多秒就算「过期」，不许拿来规划（2026-10-29 事故后新增）
 FRESH_SECONDS = 300
@@ -88,7 +112,8 @@ def shot_index():
     for name in os.listdir(RUNS):
         if not name.lower().endswith(".png"):
             continue
-        if "_title" in name or "annotated" in name or name.endswith("_b.png"):
+        if ("_title" in name or "annotated" in name or name.endswith("_b.png")
+                or "_ap_ocr" in name or "_title_ocr" in name):
             continue
         p = os.path.join(RUNS, name)
         try:
@@ -118,7 +143,7 @@ def check_image_freshness(path, max_age=None, allow_stale=False):
     `--allow-stale` 只放行、不静默：仍打印 ⚠️，提醒这是人工担责的决定。
     """
     if not os.path.exists(path):
-        raise SystemExit(f"❌ 截图不存在：{path}")
+        raise InputError(f"❌ 截图不存在：{path}")
     max_age = FRESH_SECONDS if max_age is None else float(max_age)
     age = time.time() - os.path.getmtime(path)
     newest_p, newest_t = newest_shot()
@@ -143,7 +168,7 @@ def check_image_freshness(path, max_age=None, allow_stale=False):
             "   ⛔ 不许换一张更旧的图绕过——旧图会把整层路线算错（2026-10-29 实际发生）。",
         ]
         if not allow_stale:
-            raise SystemExit("\n".join(msg))
+            raise InputError("\n".join(msg))
         print("\n".join("⚠️ " + m if i == 0 else m for i, m in enumerate(msg)))
         print("⚠️ 已按 --allow-stale 放行：结论只能当参考，不能当本局当前状态。")
     return path
@@ -162,7 +187,7 @@ def grab(adb="", device=""):
         adb_path = AF.find_adb(adb)
         dev = AF.pick_device(adb_path, device)
     except SystemExit as e:
-        raise SystemExit(f"{e}\n\n💡 抓图链路断了也不许去读 runs/shots 里的旧图。"
+        raise InputError(f"{e}\n\n💡 抓图链路断了也不许去读 runs/shots 里的旧图。"
                          "先用 `python tools/observe.py --probe` 看探测报告。")
     out = os.path.join(RUNS, time.strftime("%Y%m%d-%H%M%S") + ".png")
     AF.capture(adb_path, dev, out)
@@ -185,35 +210,50 @@ def raw_ocr(path):
     return out
 
 
-def read_layer(im):
-    """从标题区认层。认不出返回 None。"""
+def read_layer(im, raw_title_texts=None):
+    """从标题区认层。认不出返回 (None, 标题原文)。
+
+    2026-12-16：优先复用整图 OCR 的顶部文字（raw_title_texts），并走 board_read 的
+    模糊匹配（美工字掉/错一两个字也能认）；整图没读到标题才裁标题区补做 OCR。
+    """
+    if raw_title_texts is not None:
+        txt = "".join(raw_title_texts)
+        layer, _score = BR.match_layer(txt)
+        if layer is not None:
+            return layer, txt
     w, h = im.size
-    crop = im.crop((int(w * 0.35), 0, int(w * 0.65), int(h * 0.12)))
-    tmp = os.path.join(RUNS, "_title_ocr.png")
-    crop.save(tmp)
+    crop = im.crop((int(w * 0.30), 0, int(w * 0.72), int(h * 0.10)))
+    fd, tmp = tempfile.mkstemp(suffix="_title_ocr.png")
+    os.close(fd)
     try:
+        crop.save(tmp)
         texts = raw_ocr(tmp)
     finally:
-        if os.path.exists(tmp):
+        try:
             os.remove(tmp)
+        except OSError:
+            pass
     txt = "".join(texts)
-    for k, v in LAYER_TITLE.items():
-        if k in txt:
-            return v, txt
-    return None, txt
+    layer, _score = BR.match_layer(txt)
+    return layer, txt
 
 
 def read_ap(im):
     """右上角行动力数字。取最大的那个数字块。"""
     w, h = im.size
     crop = im.crop((int(w * 0.76), int(h * 0.05), int(w * 0.95), int(h * 0.25)))
-    tmp = os.path.join(RUNS, "_ap_ocr.png")
-    crop.save(tmp)
+    # 临时裁剪图放系统临时目录，不再写进 runs/shots（否则残留文件名会被 shot_index
+    # 当成最新正式截图，污染旧图闸/--latest）。
+    fd, tmp = tempfile.mkstemp(suffix="_ap_ocr.png")
+    os.close(fd)
     try:
+        crop.save(tmp)
         texts = raw_ocr(tmp)
     finally:
-        if os.path.exists(tmp):
+        try:
             os.remove(tmp)
+        except OSError:
+            pass
     nums = [int(t) for t in texts if re.fullmatch(r"\d{1,2}", t)]
     return max(nums) if nums else None
 
@@ -271,6 +311,7 @@ def detect_config(layer, starts, grid, landmarks=frozenset()):
     return name, (cfg_start if miss == 0 else None)
 
 
+@_cli_exit_codes
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--image", default=None,
@@ -329,6 +370,14 @@ def main():
                     choices=("自动", "有", "无"),
                     help="三/四/五层右区（熄日余径）有无：默认按格点宽度自动判；"
                          "拿不准时先问玩家「本局是否存在熄日余径？」再传 有/无")
+    ap.add_argument("--right-dots", dest="right_dots", default="",
+                    help="透传给 route.py：右区空地圆点坐标，如 \"10,3;9,4\"（四层锁定形状用）")
+    ap.add_argument("--auto-dots", dest="auto_dots", action="store_true",
+                    help="透传给 route.py：自动检测右区空地圆点")
+    ap.add_argument("--joint", action="store_true",
+                    help="透传给 route.py：三/四/五层改整体求解（而非分阶段）")
+    ap.add_argument("--no-must", dest="no_must", action="store_true",
+                    help="透传给 route.py：不启用必走点约束（三结局先行一步/右区配额不关）")
     ap.add_argument("--badge-none", dest="badge_none", action="store_true",
                     help="透传给 route.py：**玩家确报本局没有白圈徽章**。徽章检测崩溃时用它把 ❌ "
                          "降为 ⚠️（橡果/泪之聚落/二结局入口仍未验证）。不确定就别传")
@@ -367,7 +416,7 @@ def main():
     if a.latest:
         newest_p, _t = newest_shot()
         if not newest_p:
-            raise SystemExit(f"❌ --latest：{RUNS} 里没有截图")
+            raise InputError(f"❌ --latest：{RUNS} 里没有截图")
         a.image = newest_p
 
     if a.image:
@@ -384,7 +433,7 @@ def main():
         if not is_map:
             why = ("画面太黑（p90 偏低）＝ 还在 Loading / 转场"
                    if p90 < 25.0 else "模拟器现在多半停在战斗 / 结算 / 主菜单 / 开局界面")
-            raise SystemExit(
+            raise InputError(
                 f"❌ 这张图不是树海地图界面（中央均值 {mean:.0f} / p90 {p90:.0f}；地图应 均值<60 且 p90 在 25~110）\n"
                 f"   {why}。\n"
                 "   · 回到树海地图那一屏再跑；\n"
@@ -392,27 +441,30 @@ def main():
                 "   · 确有特殊情况（比如界面配色异常）才用 --no-map-check 跳过此检查。")
         print(f"画面判断：像树海地图（均值 {mean:.0f} / p90 {p90:.0f}）")
 
+    # 整图 OCR 只跑一遍：顶部文字供标题匹配，后面的 read_image 直接复用缓存。
+    _raw_title = [t for _cx, cy, t, _c in LO.raw_ocr_items(img)
+                  if cy <= 0.12 * im.size[1]]
     layer = a.layer
     title = ""
     if layer is None:
-        layer, title = read_layer(im)
+        layer, title = read_layer(im, _raw_title)
         if layer is None:
             # 认不出层时**先分辨「是不是根本没在地图上」**：Loading/战斗/结算画面也是暗的，
             # 能骗过亮度检查（2026-10-29 实测撞上「OPERATION ISW-NO 急不可耐 / Loading..」）。
             # 这时一句「请手传 --layer」会诱导执行方硬套层号去分析垃圾输入，所以改成先数标签。
             n_labels = len(LO.read_image(img))
             if n_labels < 4:
-                raise SystemExit(
+                raise InputError(
                     f"❌ 认不出层（标题读到「{title}」），而且只认出 {n_labels} 个节点标签\n"
                     "   这张图多半**不是树海地图**：Loading / 战斗中 / 结算 / 主菜单。\n"
                     "   · 等回到树海地图那一屏再跑 observe.py；\n"
                     "   · ⛔ 不要手传 --layer 硬套（会把垃圾输入当局面算），更不要翻旧图。")
-            raise SystemExit(f"❌ 认不出层（标题读到「{title}」）——图上确实有节点，请手传 --layer")
+            raise InputError(f"❌ 认不出层（标题读到「{title}」）——图上确实有节点，请手传 --layer")
         print(f"层：{layer}（标题「{title}」）")
     else:
         # --layer 是手传的：仍然读一眼标题做**交叉核对**。标题说的层跟手传不一致，
         # 说明图根本不对（或传错图）——这正是「读旧图」最容易露馅的地方。
-        t_layer, title = read_layer(im)
+        t_layer, title = read_layer(im, _raw_title)
         if t_layer is not None and t_layer != layer:
             print(f"⚠️ 手传 --layer {layer}，但标题「{title}」说的是第 {t_layer} 层"
                   f"——确认这张图是不是当前这局的？")
@@ -456,7 +508,7 @@ def main():
     # 兜底：不管层号是怎么来的（自动/手传），图上没节点就不是局面。
     # 狠一点拒绝，比拿一张 Loading 图算出「构型 X、18 分」好得多。
     if len(labels) < 4:
-        raise SystemExit(
+        raise InputError(
             f"❌ 这张图上只认出 {len(labels)} 个节点标签——不是可规划的树海地图。\n"
             "   常见原因：还在 Loading / 战斗中 / 结算页 / 主菜单，或画面被遮挡。\n"
             "   · 回到地图那一屏重新截（observe.py 不带 --image 就是现场截）；\n"
@@ -472,12 +524,12 @@ def main():
     rows = LO.layer_dims(layer, _six or a.config)[1]
     _has_right = LO.has_right_cols(layer, cols)
     if a.right_zone != "自动" and layer not in (3, 4, 5):
-        raise SystemExit(f"❌ --right-zone {a.right_zone} 只对三/四/五层有意义")
+        raise InputError(f"❌ --right-zone {a.right_zone} 只对三/四/五层有意义")
     if a.right_zone == "有" and not _has_right:
-        raise SystemExit("❌ 你指定本层有右区，但截图按左区宽度拟合（可能只截了左区）——"
+        raise InputError("❌ 你指定本层有右区，但截图按左区宽度拟合（可能只截了左区）——"
                          "重截完整宽度，或改 --right-zone 无")
     if a.right_zone == "无" and _has_right:
-        raise SystemExit("❌ 你指定本层无右区，但截图是完整宽度（含右区列）——"
+        raise InputError("❌ 你指定本层无右区，但截图是完整宽度（含右区列）——"
                          "先确认是否已获取四结局前置藏品/截图是否完整")
     # 三层·无右区 → 三结局问询（2026-10-30 玩家新增，强制）。
     # 这里先拦一次，免得白跑一趟 route.py；route.py 里还有同一道闸（其它入口也走它）。
@@ -535,7 +587,7 @@ def main():
         print(f"     python tools/route.py 截图 --layer {layer} --config <构型> \\")
         print(f"         --start {cand_cells[0][0]},{cand_cells[0][1]} --ap N "
               f"--visited \"<已走格>\" --root <树根> --items \"...\"")
-        raise SystemExit("❌ observe.py 只用于**进层那一刻**；滚动阶段请按上面的 route.py 命令算")
+        raise InputError("❌ observe.py 只用于**进层那一刻**；滚动阶段请按上面的 route.py 命令算")
 
     if _six:
         cfg = _six          # 六层源流：唯一构型，标题已经定死
@@ -544,7 +596,7 @@ def main():
     else:
         cfg, _cfg_start_from_diff = detect_config(layer, cand_cells, grid, obs_landmark)
     if cfg is None:
-        raise SystemExit("❌ 定不出构型——请手传 --config")
+        raise InputError("❌ 定不出构型——请手传 --config")
 
     # 起点以**构型表**为准：小人偏半格是常态，构型定下来之后起点就基本已知了。
     # 但三/四/五层的构型表**不声明起点**，所以再用两条硬判据从候选里挑：
@@ -602,7 +654,7 @@ def main():
 
     cur_ap = a.ap if a.ap is not None else read_ap(im)
     if cur_ap is None:
-        raise SystemExit("❌ 读不出行动力——请手传 --ap")
+        raise InputError("❌ 读不出行动力——请手传 --ap")
     print(f"行动力：{cur_ap}")
 
     cmd = [sys.executable, os.path.join(HERE, "route.py"), img,
@@ -612,13 +664,22 @@ def main():
         cmd += ["--start", f"{start[0]},{start[1]}",
                 "--start-origin", "detected"]   # 小人检测 ≠ 玩家口报（判词按「待确认」计）
     if start_warned:
-        cmd += ["--no-learn-start"]      # 起点是猜的 → 别写进 起点表.json
+        cmd += ["--no-learn-start",      # 起点是猜的 → 别写进 起点表.json
+                "--start-warned"]        # 让 route 判词把它记「待确认」，别装成构型背书
     if a.mode:
         cmd += ["--mode", a.mode]        # 分队模式透传给 route.py（默认 N16文明开化）
     if a.end_mode:
         cmd += ["--end-mode", a.end_mode]  # 终点模式透传（默认全程追猎）
     if a.right_zone != "自动":
         cmd += ["--right-zone", a.right_zone]   # 三/四/五层右区有无（拿不准时问玩家）
+    if a.right_dots:
+        cmd += ["--right-dots", a.right_dots]
+    if a.auto_dots:
+        cmd += ["--auto-dots"]
+    if a.joint:
+        cmd += ["--joint"]
+    if a.no_must:
+        cmd += ["--no-must"]
     if a.final:
         cmd += ["--final", a.final]      # 手报终点坐标（仅险路尽头模式）
     if a.four_ending:
@@ -647,7 +708,10 @@ def main():
         cmd += ["--labels-confirmed"]    # 玩家核过节点标签（OCR 待确认 → 事实）
     print("\n" + "─" * 60)
     sys.stdout.flush()
-    return subprocess.call(cmd)
+    # 在进程内直接跑 route.main：省一次解释器/onnxruntime/OCR 初始化，并让
+    # label_ocr 的整图 OCR 缓存跨 observe→route 复用（同一张图不重复 OCR）。
+    import route as RT
+    return RT.main(cmd[2:])
 
 
 if __name__ == "__main__":

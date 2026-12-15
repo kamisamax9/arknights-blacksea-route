@@ -166,7 +166,7 @@ def config_cells(layer, cfg):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("scenario")
-    ap.add_argument("--layer", type=int, required=True, choices=[1, 2, 3, 4, 6])
+    ap.add_argument("--layer", type=int, required=True, choices=[1, 2, 3, 4, 5, 6])
     ap.add_argument("--config", required=True)
     ap.add_argument("--end-mode", dest="end_mode", default=None, choices=list(R.END_MODES),
                     help="终点模式；缺省读 scenario 里的 end_mode 键，再缺省 = 全程追猎")
@@ -182,6 +182,12 @@ def main():
     ap.add_argument("--three-ending-pre", dest="three_ending_pre", default=None,
                     metavar="已获取|未获取",
                     help="三层·三结局=要 的前置收藏品问询；缺省读 scenario 键")
+    ap.add_argument("--second-ending", dest="second_ending", default=None,
+                    metavar="要|不要",
+                    help="五层·左区 3 个命运所指时：本局是否打二结局？缺省读 scenario 键")
+    ap.add_argument("--second-ending-node", dest="second_ending_node", default=None,
+                    metavar="c,r",
+                    help="五层·二结局=要 时左区带徽章命运所指坐标（手报）")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
 
@@ -200,6 +206,11 @@ def main():
     except ValueError as exc:
         print(f"!! {exc}")
         return 2
+    _ask2 = R.layer2_answer_errors(a.layer)
+    if _ask2:
+        print("!! 二层的「四结局」问询还没完成——先问玩家再改场景：\n   - "
+              + "\n   - ".join(_ask2))
+        return 2
     # 三层三结局问询（2026-10-30）：CLI 显式值优先，否则读 scenario 落盘值；
     # 旧 scenario 没有这两个键 → 按旧口径兜底（先行一步 2 分、不必走）。
     try:
@@ -209,6 +220,16 @@ def main():
                                else sc.get("three_ending_pre"))
     except ValueError as exc:
         print(f"!! {exc}")
+        return 2
+    try:
+        R.set_second_ending(a.second_ending if a.second_ending is not None
+                            else sc.get("second_ending"))
+    except ValueError as exc:
+        print(f"!! {exc}")
+        return 2
+    _e5 = R.layer5_scope_errors(a.layer)
+    if _e5:
+        print("!! " + "；".join(_e5))
         return 2
     # 三结局问询只在「三层 + 本层无右区」时成立：用错层/有右区都直接报错，
     # 别把答案静默写进 scenario（route.py / build_scenario 同样是硬闸）。
@@ -233,6 +254,45 @@ def main():
     nodes = sc["nodes"]
     vals = sc.setdefault("values", {})
     changes = []
+    _se = None
+    if a.layer == 5:
+        _lm5 = 8 if str(a.config).upper() == "L8" else 9
+        _left_fate = sorted(
+            tuple(int(z) for z in k.split(",")) for k, t in nodes.items()
+            if t == R.SECOND_FATE_NODE and int(k.split(",")[0]) <= _lm5)
+        _marker = len(_left_fate) >= R.SECOND_FATE_MARKER_COUNT
+        _ask5 = R.layer5_answer_errors(5, _marker)
+        if _ask5:
+            print("!! 五层的「二结局」问询还没完成——先问玩家再改场景：\n   - "
+                  + "\n   - ".join(_ask5))
+            return 2
+        # 常规五层也调用：second_ending_setup 会返回「终点=右区命运所指」。
+        try:
+            import build_scenario as BS       # 与 route/build 共用同一份二结局落盘逻辑
+            _raw_b = sc.get("second_ending_node")
+            _fb = []
+            if isinstance(_raw_b, list):
+                if (len(_raw_b) == 2
+                        and all(isinstance(z, (int, float)) for z in _raw_b)):
+                    _fb = [(int(_raw_b[0]), int(_raw_b[1]))]
+                else:
+                    _fb = [tuple(int(z) for z in q) for q in _raw_b
+                           if isinstance(q, (list, tuple)) and len(q) == 2]
+            _nx = None
+            if a.second_ending_node:
+                _parts = a.second_ending_node.split(",")
+                if len(_parts) != 2:
+                    print("!! --second-ending-node 要写成 c,r")
+                    return 2
+                _nx = (int(_parts[0]), int(_parts[1]))
+            _se = BS.second_ending_setup(
+                5, nodes, _lm5, fate_badge=_fb, answer=R.second_ending(), node_xy=_nx)
+        except Exception as exc:
+            print(f"!! 五层二结局场景生成失败：{exc}")
+            return 3
+        if _se.get("error"):
+            print("!! " + _se["error"])
+            return 3
 
     # 统一走 config_fixed：以前这里又抄了一遍分支，结果二层进不来、六层没实现
     ends, fixed = config_fixed(a.layer, a.config)
@@ -293,8 +353,28 @@ def main():
         k = f"{q[0]},{q[1]}"
         if k in nodes:
             old = nodes[k]
+            if old == "树根":
+                # 六层定点里的 (0,2)/(4,3) 可能是玩家报的树根：玩家口报的事实优先，
+                # 别把树根覆盖回「紧急作战/作战」（会丢 15 分并改预算）。
+                print(f"  ({k})  旧值 树根 保留（不定点覆盖）")
+                continue
             nodes[k] = t
             changes.append((k, old, t, "构型的固定节点"))
+    if _se:
+        _cv = dict(sc.get("cell_values") or {})
+        _cv.update(_se.get("cell_values") or {})
+        if _cv:
+            sc["cell_values"] = _cv
+        if _se.get("must"):
+            _must = sc.setdefault("must", [])
+            _have = {tuple(m) for m in _must}
+            for _q in _se["must"]:
+                if tuple(_q) not in _have:
+                    _must.append([_q[0], _q[1]])
+        if _se.get("clamp"):
+            sc["clamp_items_at"] = [[q[0], q[1]] for q in _se["clamp"]]
+        if _se.get("badged"):
+            sc["second_ending_node"] = list(_se["badged"])
 
     if end_ts:
         blk = sc.get("block") or []
@@ -328,6 +408,14 @@ def main():
                  if "险路小径" in _hard_end else "小径属软终点：可停可续）"))
     else:
         sc.pop("final_type", None)
+    if _se:
+        # 五层二结局的终点由问询决定，优先于 end_mode 的恶敌终点。
+        if _se.get("final") is not None:
+            sc["final"] = list(_se["final"])
+            sc.pop("final_type", None)
+            sc.pop("hard_final_types", None)
+        if R.second_ending() is not None:
+            sc["second_ending"] = R.second_ending()
 
     if not changes:
         print("没有需要改的格子（可能 scenario 已经覆盖过）")

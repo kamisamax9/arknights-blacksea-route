@@ -75,7 +75,7 @@ def main():
                     help="只跑标了 quick 的迷你用例（毫秒级），用于改代码时反复自查；正式提交前仍要跑全量")
     a = ap.parse_args()
 
-    data = json.load(open(CASES_PATH, encoding="utf-8"))
+    data = json.load(open(CASES_PATH, encoding="utf-8-sig"))
     cur_hash = pricing_hash()
     rec_hash = data.get("pricing_hash", "")
     stale = rec_hash != cur_hash
