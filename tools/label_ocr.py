@@ -308,7 +308,6 @@ def choose_layer_cols(xs, layer, width, cfg=None):
     """
     layer = int(layer)
     xs = [float(x) for x in xs]
-    rows = LAYER_DIMS[layer][1]
     if not xs or layer not in (3, 4, 5):
         cols = LAYER_DIMS[layer][0]
         gx = sorted(choose_lattice(xs, cols, center=width / 2.0)) if xs else []
@@ -1433,7 +1432,7 @@ def main():
             print("徽章：" + _n)
         if _bd["acorn"]:
             print("迷藏（橡果）：" + "、".join(f"({q[0]},{q[1]})" for q in _bd["acorn"])
-                  + f" → 所在节点收益 +12（rules.ACORN_VALUE；建场景时并入）")
+                  + " → 所在节点收益 +12（rules.ACORN_VALUE；建场景时并入）")
 
     for r in range(a.rows - 1, -1, -1):
         cells = []

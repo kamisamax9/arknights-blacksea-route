@@ -20,7 +20,6 @@
 退出码：0 = 一致；1 = 有差异
 """
 import argparse
-import collections
 import json
 import os
 import sys
@@ -59,7 +58,6 @@ def main():
     except SystemExit as exc:
         print(f"❌ 取不到构型 {a.config} 的边表：{exc}")
         return 1
-    cfg_cells = {p for e in cfg_edges for p in e}
     lm = a.left_max if a.left_max is not None else LO.LEFT_MAX.get(a.layer, 99)
     if a.layer == 5 and str(a.config).upper() == "L8":
         lm = 8

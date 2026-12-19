@@ -32,7 +32,6 @@ import os
 import re
 import sys
 
-import numpy as np
 from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))

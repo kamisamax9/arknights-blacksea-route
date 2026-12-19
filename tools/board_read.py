@@ -317,11 +317,11 @@ def format_board(res, thr=15.0):
                      + " → 所在节点收益 +12（建场景时并入；带橡果的空地放行）")
     lines.append(f"识别到 {len(res['cells'])} 个节点")
 
-    rows = res["rows"]
+    weak = {q for q, _ in res.get("weak", [])}
     for (c, r), txt in sorted(res["cells"].items(), key=lambda kv: (-kv[0][1], kv[0][0])):
         x = res["gx"][c]
         y = res["gy"][r]
-        tag = "  [弱]" if (c, r) in [q for q, _ in res.get("weak", [])] else ""
+        tag = "  [弱]" if (c, r) in weak else ""
         lines.append(f"  ({c},{r}) {txt:<8s} px=({round(x)},{round(y)}){tag}")
     return "\n".join(lines)
 

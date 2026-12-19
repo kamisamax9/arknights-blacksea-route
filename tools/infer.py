@@ -185,7 +185,7 @@ def main():
                 if ok_u:
                     cand.append(f"紧急作战 {pool}/{k}")
                 if ok_n:
-                    cand.append(f"普通作战")
+                    cand.append("普通作战")
                 print(f"    ({x},{y}) 距离{d} → {' / '.join(cand) if cand else '超出距离带'}")
 
     # ---------- 诡秘：距离带 + 精确数量 ----------

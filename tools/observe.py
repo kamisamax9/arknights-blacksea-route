@@ -51,7 +51,6 @@ from PIL import Image                    # noqa: E402
 import label_ocr as LO                   # noqa: E402
 import build_scenario as BS              # noqa: E402
 import board_read as BR                  # noqa: E402
-import apply_config as AC                # noqa: E402
 import check_configs as CC               # noqa: E402
 import adb_find as AF                    # noqa: E402
 import grab as G                         # noqa: E402  （只用 map_likeness，不跑它的 main）
@@ -515,12 +514,13 @@ def main():
             "   · ⛔ 不要手传 --layer / --config 硬套，更不要翻 runs/shots 里的旧图。")
     # 三/四/五层可能有/没有右区（2026-10-30）：按「完整宽度 vs 左区宽度」A/B 选列。
     # 没有右区时左区在屏幕居中，仍按完整宽度套格点会把列顶出地图区（尤其 1596 宽）。
-    cols, gx, ginfo = LO.choose_layer_cols([l[0] for l in labels], layer, im.size[0], cfg=a.config)
+    xs = [label[0] for label in labels]
     if _six:
-        # 六层「源流交汇处」不套 3/4/5 层的左右区逻辑：6 列全宽、无右区
+        # 六层源流只需拟合一次，无右区。
         cols = LO.layer_dims(6, "源流")[0]
-        gx = sorted(LO.choose_lattice([l[0] for l in labels], cols, center=im.size[0] / 2.0))
-        ginfo = {"has_right": False, "bounds_ok": True}
+        gx = sorted(LO.choose_lattice(xs, cols, center=im.size[0] / 2.0))
+    else:
+        cols, gx, _ = LO.choose_layer_cols(xs, layer, im.size[0], cfg=a.config)
     rows = LO.layer_dims(layer, _six or a.config)[1]
     _has_right = LO.has_right_cols(layer, cols)
     if a.right_zone != "自动" and layer not in (3, 4, 5):
